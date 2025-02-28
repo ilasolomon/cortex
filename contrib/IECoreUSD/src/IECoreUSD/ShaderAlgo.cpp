@@ -273,6 +273,21 @@ IECore::InternedString readShaderNetworkWalk( const pxr::SdfPath &anchorPath, co
 	IECore::CompoundDataPtr parametersData = new IECore::CompoundData();
 	IECore::CompoundDataMap &parameters = parametersData->writable();
 	std::vector<IECoreScene::ShaderNetwork::Connection> connections;
+
+	auto addParameter = [&parameters, timeCode] ( const IECore::InternedString &name, const pxr::UsdAttribute &attribute ) {
+		if( IECore::DataPtr d = IECoreUSD::DataAlgo::fromUSD( attribute, timeCode ) )
+		{
+			parameters[name] = d;
+			// If there's colorspace data on the parameter, we can store this as
+			// `<name>_colorspace`, this is how MaterialX stores colorspace on
+			// generated OSL nodes so we match here the same behaviour.
+			if( attribute.HasColorSpace() )
+			{
+				parameters[name.string() + "_colorspace"] = new IECore::InternedStringData( attribute.GetColorSpace().GetString() );
+			}
+		}
+	};
+
 	for( pxr::UsdShadeInput &i : usdShader.GetInputs() )
 	{
 		auto sourceAttributes = i.GetValueProducingAttributes();
@@ -298,17 +313,11 @@ IECore::InternedString readShaderNetworkWalk( const pxr::SdfPath &anchorPath, co
 			connections.push_back( {
 				sourceHandle, { handle, fromUSDParameterName( i.GetBaseName() ) }
 			} );
-			if( IECore::DataPtr d = IECoreUSD::DataAlgo::fromUSD( pxr::UsdAttribute( i ), timeCode ) )
-			{
-				parameters[fromUSDParameterName( i.GetBaseName() )] = d;
-			}
+			addParameter( fromUSDParameterName( i.GetBaseName() ), pxr::UsdAttribute( i ) );
 		}
 		else if( type == pxr::UsdShadeAttributeType::Input )
 		{
-			if( IECore::DataPtr d = IECoreUSD::DataAlgo::fromUSD( sourceAttributes[0], timeCode ) )
-			{
-				parameters[fromUSDParameterName( i.GetBaseName() )] = d;
-			}
+			addParameter( fromUSDParameterName( i.GetBaseName() ), sourceAttributes[0] );
 		}
 	}
 
@@ -505,6 +514,13 @@ void writeShaderParameterValues( const IECoreScene::Shader *shader, pxr::UsdShad
 			continue;
 		}
 
+		// Skip colorspace parameters, these will be set using SetColorSpace() on the
+		// USD attribute that it corresponds to.
+		if( boost::ends_with( p.first.string(), "_colorspace" ) )
+		{
+			continue;
+		}
+
 		const pxr::TfToken usdParameterName = toUSDParameterName( p.first );
 		pxr::UsdShadeInput input = usdShader.GetInput( usdParameterName );
 		if( !input )
@@ -520,6 +536,18 @@ void writeShaderParameterValues( const IECoreScene::Shader *shader, pxr::UsdShad
 			}
 			input = usdShader.CreateInput( toUSDParameterName( p.first ), typeName );
 		}
+
+		// Make sure to set any colorspace parameters onto the attribute
+		// if any exist.
+		auto it = shader->parameters().find( p.first.string() + "_colorspace" );
+		if( it != shader->parameters().end() )
+		{
+			if( auto *s = IECore::runTimeCast<IECore::InternedStringData>( it->second.get() ) )
+			{
+				pxr::UsdAttribute( input ).SetColorSpace( pxr::TfToken( s->readable().string() ) );
+			}
+		}
+
 		if( auto *s = IECore::runTimeCast<IECore::StringData>( p.second.get() ) )
 		{
 			// USD has several "stringy" types - convert if necessary.
