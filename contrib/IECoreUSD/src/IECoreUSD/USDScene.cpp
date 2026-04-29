@@ -63,6 +63,7 @@ IECORE_PUSH_DEFAULT_VISIBILITY
 #include "pxr/usd/usdGeom/primvar.h"
 #include "pxr/usd/usdGeom/primvarsAPI.h"
 #include "pxr/usd/usdGeom/scope.h"
+#include "pxr/usd/usdGeom/subset.h"
 #include "pxr/usd/usdGeom/tokens.h"
 #include "pxr/usd/usdGeom/xform.h"
 #include "pxr/usd/usdLux/lightAPI.h"
@@ -503,26 +504,45 @@ void populateMaterial( pxr::UsdShadeMaterial &mat, const boost::container::flat_
 	}
 }
 
-std::tuple<pxr::TfToken, pxr::TfToken> materialOutputAndPurpose( const std::string &attributeName )
+std::tuple<pxr::TfToken, pxr::TfToken, pxr::TfToken> materialOutputAndPurpose( const std::string &attributeName )
 {
+	std::string attrName = attributeName;
+	pxr::TfToken geomSubset = pxr::TfToken();
+	size_t pos = attributeName.find( "geomSubset:" );
+	if( pos != std::string::npos )
+	{
+		attrName = attributeName.substr(0, pos - 1);
+		geomSubset = pxr::TfToken( attributeName.substr( pos + 11 ) );
+	}
+
 	for( const auto &purpose : { pxr::UsdShadeTokens->preview, pxr::UsdShadeTokens->full } )
 	{
 		if(
-			boost::ends_with( attributeName, purpose.GetString() ) &&
-			attributeName.size() > purpose.GetString().size()
+			boost::ends_with( attrName, purpose.GetString() ) &&
+			attrName.size() > purpose.GetString().size()
 		)
 		{
-			size_t colonIndex = attributeName.size() - purpose.GetString().size() - 1;
-			if( attributeName[colonIndex] == ':' )
+			size_t colonIndex = attrName.size() - purpose.GetString().size() - 1;
+			if( attrName[colonIndex] == ':' )
 			{
 				return std::make_tuple(
-					AttributeAlgo::nameToUSD( attributeName.substr( 0, colonIndex ) ).name,
-					pxr::TfToken( attributeName.substr( colonIndex + 1 ) )
+					AttributeAlgo::nameToUSD( attrName.substr( 0, colonIndex ) ).name,
+					pxr::TfToken( attrName.substr( colonIndex + 1 ) ),
+					geomSubset
 				);
 			}
 		}
 	}
-	return { AttributeAlgo::nameToUSD( attributeName ).name, pxr::UsdShadeTokens->allPurpose };
+	return { AttributeAlgo::nameToUSD( attrName ).name, pxr::UsdShadeTokens->allPurpose, geomSubset };
+}
+
+pxr::TfToken geomSubsetElementTypeForMaterial( const pxr::UsdPrim &prim )
+{
+	if( prim.IsA<pxr::UsdGeomMesh>() )
+	{
+		return pxr::UsdGeomTokens->face;
+	}
+	return pxr::TfToken();
 }
 
 using ShaderNetworkCacheKey = std::pair<pxr::SdfPath, pxr::UsdTimeCode>;
@@ -974,12 +994,27 @@ USDScene::~USDScene()
 				return;
 			}
 
+			// True when the whole-location networks match the bound material, so only
+			// GeomSubset materials remain to be written.
+			bool wholeLocationBound = false;
+
 			if( m_materialBinds.size() )
 			{
 				bool isUnique = false;
+				bool hasWholeLocationMaterial = false;
 
-				for( const auto &[purpose, material] : m_materials )
+				for( const auto &[purpose, materialSubsets] : m_materials )
 				{
+					// Bindings apply to the whole location, so compare against the networks
+					// assigned to the location itself, not to its GeomSubsets.
+					auto wholeLocation = materialSubsets.find( pxr::TfToken() );
+					if( wholeLocation == materialSubsets.end() )
+					{
+						continue;
+					}
+					const MaterialNetworks &material = wholeLocation->second;
+					hasWholeLocationMaterial = true;
+
 					// Use a hash to identify the combination of shaders in this material.
 					IECore::MurmurHash materialHash;
 					for( const auto &[output, shaderNetwork] : material )
@@ -1028,7 +1063,7 @@ USDScene::~USDScene()
 					}
 				}
 
-				if( !m_materials.size() )
+				if( !hasWholeLocationMaterial )
 				{
 					// If there is a material bind but no materials assigned directly, ensure we apply the bind anyways.
 					for( const auto &purpose : { pxr::UsdShadeTokens->allPurpose, pxr::UsdShadeTokens->preview, pxr::UsdShadeTokens->full } )
@@ -1052,12 +1087,11 @@ USDScene::~USDScene()
 							}
 						}
 					}
-					return;
 				}
 				else if( !isUnique )
 				{
-					// Return early if the shaders are bound to material prims.
-					return;
+					// The shaders are bound to material prims.
+					wholeLocationBound = true;
 				}
 				else
 				{
@@ -1066,6 +1100,23 @@ USDScene::~USDScene()
 						fmt::format( "Generating unique materials for \"{}\" (see warnings above).", m_location->prim.GetPath().GetString() )
 					);
 				}
+			}
+
+			// Return early if there's nothing left to write.
+			bool needMaterials = false;
+			for( const auto &[purpose, materialSubsets] : m_materials )
+			{
+				for( const auto &[materialSubset, material] : materialSubsets )
+				{
+					if( !materialSubset.IsEmpty() || !wholeLocationBound )
+					{
+						needMaterials = true;
+					}
+				}
+			}
+			if( !needMaterials )
+			{
+				return;
 			}
 
 			pxr::UsdGeomScope materialContainer = pxr::UsdGeomScope::Get( m_root->getStage(), topAncestor.AppendChild( pxr::TfToken( "materials" ) ) );
@@ -1078,30 +1129,55 @@ USDScene::~USDScene()
 				materialContainer.GetPrim().SetMetadata( g_metadataAutoMaterials, true );
 			}
 
-			for( const auto &[purpose, material] : m_materials )
+			for( const auto &[purpose, materialSubsets] : m_materials )
 			{
-				// Use a hash to identify the combination of shaders in this material.
-				IECore::MurmurHash materialHash;
-				for( const auto &[output, shaderNetwork] : material )
+				for( const auto &[materialSubset, material] : materialSubsets )
 				{
-					materialHash.append( output );
-					materialHash.append( shaderNetwork->Object::hash() );
-				}
-				pxr::TfToken matName( "material_" + materialHash.toString() );
+					if( materialSubset.IsEmpty() && wholeLocationBound )
+					{
+						continue;
+					}
 
-				// Write the material if it hasn't been written already.
-				pxr::SdfPath matPath = materialContainer.GetPrim().GetPath().AppendChild( matName );
-				pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( materialContainer.GetPrim().GetStage(), matPath );
-				if( !mat )
-				{
-					mat = pxr::UsdShadeMaterial::Define( materialContainer.GetPrim().GetStage(), matPath );
-					populateMaterial( mat, material );
-				}
+					// Use a hash to identify the combination of shaders in this material.
+					IECore::MurmurHash materialHash;
+					for( const auto &[output, shaderNetwork] : material )
+					{
+						materialHash.append( output );
+						materialHash.append( shaderNetwork->Object::hash() );
+					}
+					pxr::TfToken matName( "material_" + materialHash.toString() );
 
-				// Bind the material to this location
-				pxr::UsdShadeMaterialBindingAPI::Apply( m_location->prim ).Bind(
-					mat, pxr::UsdShadeTokens->fallbackStrength, purpose
-				);
+					// Write the material if it hasn't been written already.
+					pxr::SdfPath matPath = materialContainer.GetPrim().GetPath().AppendChild( matName );
+					pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( materialContainer.GetPrim().GetStage(), matPath );
+					if( !mat )
+					{
+						mat = pxr::UsdShadeMaterial::Define( materialContainer.GetPrim().GetStage(), matPath );
+						populateMaterial( mat, material );
+					}
+
+					// Bind the material to GeomSubset or directly to this location
+					if( materialSubset.IsEmpty() )
+					{
+						pxr::UsdShadeMaterialBindingAPI::Apply( m_location->prim ).Bind(
+							mat, pxr::UsdShadeTokens->fallbackStrength, purpose
+						);
+					}
+					else
+					{
+						pxr::TfToken elementType = geomSubsetElementTypeForMaterial( m_location->prim );
+						for( auto &geomSubset : pxr::UsdGeomSubset::GetGeomSubsets( pxr::UsdGeomImageable( m_location->prim ), elementType, pxr::UsdShadeTokens->materialBind ) )
+						{
+							if( geomSubset.GetPrim().GetName() == materialSubset )
+							{
+								pxr::UsdShadeMaterialBindingAPI::Apply( geomSubset.GetPrim() ).Bind(
+									mat, pxr::UsdShadeTokens->fallbackStrength, purpose
+								);
+								break;
+							}
+						}
+					}
+				}
 			}
 		}
 		catch( std::exception &e )
@@ -1305,9 +1381,9 @@ bool USDScene::hasAttribute( const SceneInterface::Name &name ) const
 	}
 	else
 	{
-		const auto &[output, purpose] = materialOutputAndPurpose( name.string() );
+		const auto &[output, purpose, geomSubsetName] = materialOutputAndPurpose( name.string() );
 
-		if( m_location->prim.IsA<pxr::UsdShadeMaterial>() )
+		if( geomSubsetName.IsEmpty() && m_location->prim.IsA<pxr::UsdShadeMaterial>() )
 		{
 			pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( m_root->getStage(), m_location->prim.GetPath() );
 			if( pxr::UsdShadeOutput o = mat.GetOutput( output ) )
@@ -1316,13 +1392,37 @@ bool USDScene::hasAttribute( const SceneInterface::Name &name ) const
 			}
 		}
 
-		if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( m_location->prim, purpose ) )
+		if( !geomSubsetName.IsEmpty() )
+		{
+			pxr::TfToken familyType = pxr::UsdGeomSubset::GetFamilyType( pxr::UsdGeomImageable( m_location->prim ), pxr::UsdShadeTokens->materialBind );
+			if( familyType == pxr::UsdGeomTokens->unrestricted )
+			{
+				return false;
+			}
+			pxr::TfToken elementType = geomSubsetElementTypeForMaterial( m_location->prim );
+			for( auto &geomSubset : pxr::UsdGeomSubset::GetGeomSubsets( pxr::UsdGeomImageable( m_location->prim ), elementType, pxr::UsdShadeTokens->materialBind ) )
+			{
+				if( geomSubset.GetPrim().GetName() == geomSubsetName )
+				{
+					if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( geomSubset.GetPrim(), purpose ) )
+					{
+						if( pxr::UsdShadeOutput o = mat.GetOutput( output ) )
+						{
+							return ShaderAlgo::canReadShaderNetwork( o );
+						}
+					}
+					break;
+				}
+			}
+		}
+		else if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( m_location->prim, purpose ) )
 		{
 			if( pxr::UsdShadeOutput o = mat.GetOutput( output ) )
 			{
 				return ShaderAlgo::canReadShaderNetwork( o );
 			}
 		}
+
 		return false;
 	}
 }
@@ -1429,6 +1529,31 @@ void USDScene::attributeNames( SceneInterface::NameList &attrs ) const
 					attrName = attrName.string() + ":" + purpose.GetString();
 				}
 				attrs.push_back( attrName );
+			}
+		}
+		pxr::TfToken familyType = pxr::UsdGeomSubset::GetFamilyType( pxr::UsdGeomImageable( m_location->prim ), pxr::UsdShadeTokens->materialBind );
+		if( familyType != pxr::UsdGeomTokens->unrestricted )
+		{
+			pxr::TfToken elementType = geomSubsetElementTypeForMaterial( m_location->prim );
+			for( auto &geomSubset : pxr::UsdGeomSubset::GetGeomSubsets( pxr::UsdGeomImageable( m_location->prim ), elementType, pxr::UsdShadeTokens->materialBind ) )
+			{
+				if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( geomSubset.GetPrim(), purpose ) )
+				{
+					for( pxr::UsdShadeOutput &o : mat.GetOutputs( /* onlyAuthored = */ true ) )
+					{
+						if( !ShaderAlgo::canReadShaderNetwork( o ) )
+						{
+							continue;
+						}
+						InternedString attrName = AttributeAlgo::nameFromUSD( { o.GetBaseName() , false } );
+						if( !purpose.IsEmpty() )
+						{
+							attrName = attrName.string() + ":" + purpose.GetString();
+						}
+						attrName = attrName.string() + ":geomSubset:" + geomSubset.GetPrim().GetName().GetString();
+						attrs.push_back( attrName );
+					}
+				}
 			}
 		}
 	}
@@ -1543,9 +1668,9 @@ ConstObjectPtr USDScene::readAttribute( const SceneInterface::Name &name, double
 	}
 	else
 	{
-		const auto &[output, purpose] = materialOutputAndPurpose( name.string() );
+		const auto &[output, purpose, geomSubsetName] = materialOutputAndPurpose( name.string() );
 
-		if( m_location->prim.IsA<pxr::UsdShadeMaterial>() )
+		if( geomSubsetName.IsEmpty() && m_location->prim.IsA<pxr::UsdShadeMaterial>() )
 		{
 			pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( m_root->getStage(), m_location->prim.GetPath() );
 			if( pxr::UsdShadeOutput o = mat.GetOutput( output ) )
@@ -1554,7 +1679,30 @@ ConstObjectPtr USDScene::readAttribute( const SceneInterface::Name &name, double
 			}
 		}
 
-		if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( m_location->prim, purpose ) )
+		if( !geomSubsetName.IsEmpty() )
+		{
+			pxr::TfToken familyType = pxr::UsdGeomSubset::GetFamilyType( pxr::UsdGeomImageable( m_location->prim ), pxr::UsdShadeTokens->materialBind );
+			if( familyType == pxr::UsdGeomTokens->unrestricted )
+			{
+				return nullptr;
+			}
+			pxr::TfToken elementType = geomSubsetElementTypeForMaterial( m_location->prim );
+			for( auto &geomSubset : pxr::UsdGeomSubset::GetGeomSubsets( pxr::UsdGeomImageable( m_location->prim ), elementType, pxr::UsdShadeTokens->materialBind ) )
+			{
+				if( geomSubset.GetPrim().GetName() == geomSubsetName )
+				{
+					if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( geomSubset.GetPrim(), purpose ) )
+					{
+						if( pxr::UsdShadeOutput o = mat.GetOutput( output ) )
+						{
+							return m_root->readShaderNetwork( o, m_root->timeCode( time ) );
+						}
+					}
+					break;
+				}
+			}
+		}
+		else if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( m_location->prim, purpose ) )
 		{
 			if( pxr::UsdShadeOutput o = mat.GetOutput( output ) )
 			{
@@ -1648,14 +1796,17 @@ void USDScene::writeAttribute( const SceneInterface::Name &name, const Object *a
 		// TODO : Just check if the parent is a Scope to determine if this is a material container?
 		else if( m_location->prim.GetParent().IsA<pxr::UsdGeomScope>() )
 		{
-			const auto &[output, purpose] = materialOutputAndPurpose( name.string() );
-			m_materials[purpose][output] = shaderNetwork;
+			// Material prims don't have GeomSubsets, so the networks are stored for the
+			// whole location.
+			const auto &[output, purpose, geomSubset] = materialOutputAndPurpose( name.string() );
+			m_materials[purpose][pxr::TfToken()][output] = shaderNetwork;
 
 			pxr::SdfPath matPath = m_location->prim.GetPath();
 
 			// Re-calculate each time we come across a new ShaderNetwork
-			for( const auto &[purpose, material] : m_materials )
+			for( const auto &[purpose, materialSubsets] : m_materials )
 			{
+				const MaterialNetworks &material = materialSubsets.at( pxr::TfToken() );
 				pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( m_root->getStage(), matPath );
 				if( !mat )
 				{
@@ -1677,8 +1828,8 @@ void USDScene::writeAttribute( const SceneInterface::Name &name, const Object *a
 		}
 		else
 		{
-			const auto &[output, purpose] = materialOutputAndPurpose( name.string() );
-			m_materials[purpose][output] = shaderNetwork;
+			const auto &[output, purpose, geomSubset] = materialOutputAndPurpose( name.string() );
+			m_materials[purpose][geomSubset][output] = shaderNetwork;
 		}
 	}
 	else if( name.string() == "gaffer:globals" )
@@ -1706,7 +1857,7 @@ void USDScene::writeAttribute( const SceneInterface::Name &name, const Object *a
 	{
 		if( const IECore::StringData *stringData = runTimeCast<const StringData>( attribute ) )
 		{
-			const auto &[output, purpose] = materialOutputAndPurpose( name.string() );
+			const auto &[output, purpose, geomSubset] = materialOutputAndPurpose( name.string() );
 			m_materialBinds[purpose] = pxr::SdfPath( stringData->readable() );
 		}
 	}
@@ -2114,6 +2265,22 @@ void USDScene::attributesHash( double time, IECore::MurmurHash &h ) const
 				mightBeTimeVarying = mightBeTimeVarying || m_root->shaderNetworkMightBeTimeVarying( o );
 			}
 			haveMaterials = true;
+		}
+		pxr::TfToken familyType = pxr::UsdGeomSubset::GetFamilyType( pxr::UsdGeomImageable( m_location->prim ), pxr::UsdShadeTokens->materialBind );
+		if( familyType != pxr::UsdGeomTokens->unrestricted )
+		{
+			for( auto &geomSubset : pxr::UsdGeomSubset::GetGeomSubsets( pxr::UsdGeomImageable( m_location->prim ), geomSubsetElementTypeForMaterial( m_location->prim ), pxr::UsdShadeTokens->materialBind ) )
+			{
+				if( pxr::UsdShadeMaterial mat = m_root->computeBoundMaterial( geomSubset.GetPrim(), purpose ) )
+				{
+					append( mat.GetPrim().GetPath(), h );
+					for( pxr::UsdShadeOutput &o : mat.GetOutputs( /* onlyAuthored = */ true ) )
+					{
+						mightBeTimeVarying = mightBeTimeVarying || m_root->shaderNetworkMightBeTimeVarying( o );
+					}
+				}
+				haveMaterials = true;
+			}
 		}
 	}
 

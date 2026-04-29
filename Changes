@@ -10,6 +10,7 @@ Features
   - Create `__materials` set for locations acting as materials.
   - Added `usd:material:binding` as well as `usd:material:binding:full` and `usd:material:binding:preview` attributes to round-trip material bindings.
   - If the shader networks assigned to the material location matches the shader networks assigned to the location with the binding attribute, a `cortex_autoMaterials` scope won't be created on the location and instead will bind to the material location only to improve round-tripping consistency with other DCCs.
+- IECoreUSD : GeomSubsets support for meshes and material binds.
 
 
 
