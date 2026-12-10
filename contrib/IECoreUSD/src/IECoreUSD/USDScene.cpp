@@ -717,6 +717,11 @@ class USDScene::IO : public RefCounted
 		{
 			if( m_openMode == IndexedIO::Write )
 			{
+				for( const auto &pending : m_pendingMaterials )
+				{
+					USDScene::writeMaterials( this, pending.prim, pending.materials, pending.materialBinds );
+				}
+
 				for( auto &tagSet : tagSets )
 				{
 					writeSetInternal( root(), pxr::TfToken( tagSet.first.string() ), tagSet.second );
@@ -878,6 +883,14 @@ class USDScene::IO : public RefCounted
 			writeAccessor.release();
 		}
 
+		// Called for locations with material bindings, to write their materials once
+		// the whole scene has been written.
+		void addPendingMaterials( const pxr::UsdPrim &prim, const Materials &materials, const MaterialBinds &materialBinds )
+		{
+			std::lock_guard<std::mutex> lock( m_pendingMaterialsMutex );
+			m_pendingMaterials.push_back( { prim, materials, materialBinds } );
+		}
+
 		const IECore::MurmurHash getMaterialHash( const pxr::SdfPath &path, const pxr::TfToken &purpose )
 		{
 			MaterialHashes::const_accessor readAccessor;
@@ -952,6 +965,15 @@ class USDScene::IO : public RefCounted
 		// Store the material hash to compare and potentially reference.
 		MaterialHashes m_materialHashes;
 
+		struct PendingMaterials
+		{
+			pxr::UsdPrim prim;
+			Materials materials;
+			MaterialBinds materialBinds;
+		};
+		std::mutex m_pendingMaterialsMutex;
+		std::vector<PendingMaterials> m_pendingMaterials;
+
 		// Used to identify a file uniquely ( including between different openings of the same filename,
 		// since closing and reopening a file may cause USD to shuffle the contents ).
 		const int m_uniqueId;
@@ -977,216 +999,231 @@ USDScene::USDScene( IOPtr io, LocationPtr location )
 
 USDScene::~USDScene()
 {
-	if( m_materials.size() || m_materialBinds.size() )
+	if( !m_materials.size() && !m_materialBinds.size() )
 	{
-		try
+		return;
+	}
+
+	if( m_materialBinds.size() && !m_location->prim.IsA<pxr::UsdShadeMaterial>() )
+	{
+		// The bound material prims may not have been written yet, so the
+		// materials are written once the whole scene has been.
+		m_root->addPendingMaterials( m_location->prim, m_materials, m_materialBinds );
+		return;
+	}
+
+	writeMaterials( m_root.get(), m_location->prim, m_materials, m_materialBinds );
+}
+
+void USDScene::writeMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials, MaterialBinds materialBinds )
+{
+	try
+	{
+		// The root of the scene can't be referenced, so store our shaders 1 step above the root level
+		pxr::SdfPath topAncestor = prim.GetPath();
+		while( topAncestor.GetPathElementCount() > 1 )
 		{
-			// The root of the scene can't be referenced, so store our shaders 1 step above the root level
-			pxr::SdfPath topAncestor = m_location->prim.GetPath();
-			while( topAncestor.GetPathElementCount() > 1 )
+			topAncestor = topAncestor.GetParentPath();
+		}
+
+		// Already converted global materials
+		if( prim.IsA<pxr::UsdShadeMaterial>() )
+		{
+			return;
+		}
+
+		// True when the whole-location networks match the bound material, so only
+		// GeomSubset materials remain to be written.
+		bool wholeLocationBound = false;
+
+		if( materialBinds.size() )
+		{
+			bool isUnique = false;
+			bool hasWholeLocationMaterial = false;
+
+			for( const auto &[purpose, materialSubsets] : materials )
 			{
-				topAncestor = topAncestor.GetParentPath();
-			}
-
-			// Already converted global materials
-			if( m_location->prim.IsA<pxr::UsdShadeMaterial>() )
-			{
-				return;
-			}
-
-			// True when the whole-location networks match the bound material, so only
-			// GeomSubset materials remain to be written.
-			bool wholeLocationBound = false;
-
-			if( m_materialBinds.size() )
-			{
-				bool isUnique = false;
-				bool hasWholeLocationMaterial = false;
-
-				for( const auto &[purpose, materialSubsets] : m_materials )
+				// Bindings apply to the whole location, so compare against the networks
+				// assigned to the location itself, not to its GeomSubsets.
+				auto wholeLocation = materialSubsets.find( pxr::TfToken() );
+				if( wholeLocation == materialSubsets.end() )
 				{
-					// Bindings apply to the whole location, so compare against the networks
-					// assigned to the location itself, not to its GeomSubsets.
-					auto wholeLocation = materialSubsets.find( pxr::TfToken() );
-					if( wholeLocation == materialSubsets.end() )
-					{
-						continue;
-					}
-					const MaterialNetworks &material = wholeLocation->second;
-					hasWholeLocationMaterial = true;
+					continue;
+				}
+				const MaterialNetworks &material = wholeLocation->second;
+				hasWholeLocationMaterial = true;
 
-					// Use a hash to identify the combination of shaders in this material.
-					IECore::MurmurHash materialHash;
-					for( const auto &[output, shaderNetwork] : material )
-					{
-						materialHash.append( output );
-						materialHash.append( shaderNetwork->Object::hash() );
-					}
+				// Use a hash to identify the combination of shaders in this material.
+				IECore::MurmurHash materialHash;
+				for( const auto &[output, shaderNetwork] : material )
+				{
+					materialHash.append( output );
+					materialHash.append( shaderNetwork->Object::hash() );
+				}
 
-					if( m_materialBinds.contains( purpose ) )
-					{
-						pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( m_root->getStage(), m_materialBinds[purpose] );
-						if( !mat )
-						{
-							IECore::msg(
-								IECore::Msg::Warning, "USDScene::~USDScene",
-								fmt::format( "Unable to find material \"{}\" to bind to \"{}\"",
-									m_materialBinds[purpose].GetString(), m_location->prim.GetPath().GetString() )
-							);
-							isUnique = true;
-							break;
-						}
-						if( m_root->getMaterialHash( m_materialBinds[purpose], purpose ) != materialHash )
-						{
-							IECore::msg(
-								IECore::Msg::Warning, "USDScene::~USDScene",
-								fmt::format( "Unable to bind material \"{}\" to \"{}\" as they do not match.",
-									m_materialBinds[purpose].GetString(), m_location->prim.GetPath().GetString() )
-							);
-							isUnique = true;
-							break;
-						}
-						// Bind the material to this location
-						pxr::UsdShadeMaterialBindingAPI::Apply( m_location->prim ).Bind(
-							mat, pxr::UsdShadeTokens->fallbackStrength, purpose
-						);
-					}
-					else
+				if( materialBinds.contains( purpose ) )
+				{
+					pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( root->getStage(), materialBinds[purpose] );
+					if( !mat )
 					{
 						IECore::msg(
 							IECore::Msg::Warning, "USDScene::~USDScene",
-							fmt::format( "Unable to find the correct purpose \"{}\" on material \"{}\" to bind to \"{}\".",
-								purpose.GetString(), m_materialBinds[purpose].GetString(), m_location->prim.GetPath().GetString() )
+							fmt::format( "Unable to find material \"{}\" to bind to \"{}\"",
+								materialBinds[purpose].GetString(), prim.GetPath().GetString() )
 						);
 						isUnique = true;
 						break;
 					}
-				}
-
-				if( !hasWholeLocationMaterial )
-				{
-					// If there is a material bind but no materials assigned directly, ensure we apply the bind anyways.
-					for( const auto &purpose : { pxr::UsdShadeTokens->allPurpose, pxr::UsdShadeTokens->preview, pxr::UsdShadeTokens->full } )
+					if( root->getMaterialHash( materialBinds[purpose], purpose ) != materialHash )
 					{
-						if( m_materialBinds.contains( purpose ) )
-						{
-							pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( m_root->getStage(), m_materialBinds[purpose] );
-							if ( mat )
-							{
-								pxr::UsdShadeMaterialBindingAPI::Apply( m_location->prim ).Bind(
-									mat, pxr::UsdShadeTokens->fallbackStrength, purpose
-								);
-							}
-							else
-							{
-								IECore::msg(
-									IECore::Msg::Warning, "USDScene::~USDScene",
-									fmt::format( "Unable to find material \"{}\" to bind to \"{}\"",
-										m_materialBinds[purpose].GetString(), m_location->prim.GetPath().GetString() )
-								);
-							}
-						}
+						IECore::msg(
+							IECore::Msg::Warning, "USDScene::~USDScene",
+							fmt::format( "Unable to bind material \"{}\" to \"{}\" as they do not match.",
+								materialBinds[purpose].GetString(), prim.GetPath().GetString() )
+						);
+						isUnique = true;
+						break;
 					}
-				}
-				else if( !isUnique )
-				{
-					// The shaders are bound to material prims.
-					wholeLocationBound = true;
+					// Bind the material to this location
+					pxr::UsdShadeMaterialBindingAPI::Apply( prim ).Bind(
+						mat, pxr::UsdShadeTokens->fallbackStrength, purpose
+					);
 				}
 				else
 				{
 					IECore::msg(
 						IECore::Msg::Warning, "USDScene::~USDScene",
-						fmt::format( "Generating unique materials for \"{}\" (see warnings above).", m_location->prim.GetPath().GetString() )
+						fmt::format( "Unable to find the correct purpose \"{}\" on material \"{}\" to bind to \"{}\".",
+							purpose.GetString(), materialBinds[purpose].GetString(), prim.GetPath().GetString() )
+					);
+					isUnique = true;
+					break;
+				}
+			}
+
+			if( !hasWholeLocationMaterial )
+			{
+				// If there is a material bind but no materials assigned directly, ensure we apply the bind anyways.
+				for( const auto &purpose : { pxr::UsdShadeTokens->allPurpose, pxr::UsdShadeTokens->preview, pxr::UsdShadeTokens->full } )
+				{
+					if( materialBinds.contains( purpose ) )
+					{
+						pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( root->getStage(), materialBinds[purpose] );
+						if ( mat )
+						{
+							pxr::UsdShadeMaterialBindingAPI::Apply( prim ).Bind(
+								mat, pxr::UsdShadeTokens->fallbackStrength, purpose
+							);
+						}
+						else
+						{
+							IECore::msg(
+								IECore::Msg::Warning, "USDScene::~USDScene",
+								fmt::format( "Unable to find material \"{}\" to bind to \"{}\"",
+									materialBinds[purpose].GetString(), prim.GetPath().GetString() )
+							);
+						}
+					}
+				}
+			}
+			else if( !isUnique )
+			{
+				// The shaders are bound to material prims.
+				wholeLocationBound = true;
+			}
+			else
+			{
+				IECore::msg(
+					IECore::Msg::Warning, "USDScene::~USDScene",
+					fmt::format( "Generating unique materials for \"{}\" (see warnings above).", prim.GetPath().GetString() )
+				);
+			}
+		}
+
+		// Return early if there's nothing left to write.
+		bool needMaterials = false;
+		for( const auto &[purpose, materialSubsets] : materials )
+		{
+			for( const auto &[materialSubset, material] : materialSubsets )
+			{
+				if( !materialSubset.IsEmpty() || !wholeLocationBound )
+				{
+					needMaterials = true;
+				}
+			}
+		}
+		if( !needMaterials )
+		{
+			return;
+		}
+
+		pxr::UsdGeomScope materialContainer = pxr::UsdGeomScope::Get( root->getStage(), topAncestor.AppendChild( pxr::TfToken( "materials" ) ) );
+		if( !materialContainer )
+		{
+			// Create a /topLevel/materials container since it doesn't already exist
+			materialContainer = pxr::UsdGeomScope::Define( root->getStage(), topAncestor.AppendChild( pxr::TfToken( "materials" ) ) );
+
+			// Label with metadata to say that this is not a real location in the scene graph
+			materialContainer.GetPrim().SetMetadata( g_metadataAutoMaterials, true );
+		}
+
+		for( const auto &[purpose, materialSubsets] : materials )
+		{
+			for( const auto &[materialSubset, material] : materialSubsets )
+			{
+				if( materialSubset.IsEmpty() && wholeLocationBound )
+				{
+					continue;
+				}
+
+				// Use a hash to identify the combination of shaders in this material.
+				IECore::MurmurHash materialHash;
+				for( const auto &[output, shaderNetwork] : material )
+				{
+					materialHash.append( output );
+					materialHash.append( shaderNetwork->Object::hash() );
+				}
+				pxr::TfToken matName( "material_" + materialHash.toString() );
+
+				// Write the material if it hasn't been written already.
+				pxr::SdfPath matPath = materialContainer.GetPrim().GetPath().AppendChild( matName );
+				pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( materialContainer.GetPrim().GetStage(), matPath );
+				if( !mat )
+				{
+					mat = pxr::UsdShadeMaterial::Define( materialContainer.GetPrim().GetStage(), matPath );
+					populateMaterial( mat, material );
+				}
+
+				// Bind the material to GeomSubset or directly to this location
+				if( materialSubset.IsEmpty() )
+				{
+					pxr::UsdShadeMaterialBindingAPI::Apply( prim ).Bind(
+						mat, pxr::UsdShadeTokens->fallbackStrength, purpose
 					);
 				}
-			}
-
-			// Return early if there's nothing left to write.
-			bool needMaterials = false;
-			for( const auto &[purpose, materialSubsets] : m_materials )
-			{
-				for( const auto &[materialSubset, material] : materialSubsets )
+				else
 				{
-					if( !materialSubset.IsEmpty() || !wholeLocationBound )
+					pxr::TfToken elementType = geomSubsetElementTypeForMaterial( prim );
+					for( auto &geomSubset : pxr::UsdGeomSubset::GetGeomSubsets( pxr::UsdGeomImageable( prim ), elementType, pxr::UsdShadeTokens->materialBind ) )
 					{
-						needMaterials = true;
-					}
-				}
-			}
-			if( !needMaterials )
-			{
-				return;
-			}
-
-			pxr::UsdGeomScope materialContainer = pxr::UsdGeomScope::Get( m_root->getStage(), topAncestor.AppendChild( pxr::TfToken( "materials" ) ) );
-			if( !materialContainer )
-			{
-				// Create a /topLevel/materials container since it doesn't already exist
-				materialContainer = pxr::UsdGeomScope::Define( m_root->getStage(), topAncestor.AppendChild( pxr::TfToken( "materials" ) ) );
-
-				// Label with metadata to say that this is not a real location in the scene graph
-				materialContainer.GetPrim().SetMetadata( g_metadataAutoMaterials, true );
-			}
-
-			for( const auto &[purpose, materialSubsets] : m_materials )
-			{
-				for( const auto &[materialSubset, material] : materialSubsets )
-				{
-					if( materialSubset.IsEmpty() && wholeLocationBound )
-					{
-						continue;
-					}
-
-					// Use a hash to identify the combination of shaders in this material.
-					IECore::MurmurHash materialHash;
-					for( const auto &[output, shaderNetwork] : material )
-					{
-						materialHash.append( output );
-						materialHash.append( shaderNetwork->Object::hash() );
-					}
-					pxr::TfToken matName( "material_" + materialHash.toString() );
-
-					// Write the material if it hasn't been written already.
-					pxr::SdfPath matPath = materialContainer.GetPrim().GetPath().AppendChild( matName );
-					pxr::UsdShadeMaterial mat = pxr::UsdShadeMaterial::Get( materialContainer.GetPrim().GetStage(), matPath );
-					if( !mat )
-					{
-						mat = pxr::UsdShadeMaterial::Define( materialContainer.GetPrim().GetStage(), matPath );
-						populateMaterial( mat, material );
-					}
-
-					// Bind the material to GeomSubset or directly to this location
-					if( materialSubset.IsEmpty() )
-					{
-						pxr::UsdShadeMaterialBindingAPI::Apply( m_location->prim ).Bind(
-							mat, pxr::UsdShadeTokens->fallbackStrength, purpose
-						);
-					}
-					else
-					{
-						pxr::TfToken elementType = geomSubsetElementTypeForMaterial( m_location->prim );
-						for( auto &geomSubset : pxr::UsdGeomSubset::GetGeomSubsets( pxr::UsdGeomImageable( m_location->prim ), elementType, pxr::UsdShadeTokens->materialBind ) )
+						if( geomSubset.GetPrim().GetName() == materialSubset )
 						{
-							if( geomSubset.GetPrim().GetName() == materialSubset )
-							{
-								pxr::UsdShadeMaterialBindingAPI::Apply( geomSubset.GetPrim() ).Bind(
-									mat, pxr::UsdShadeTokens->fallbackStrength, purpose
-								);
-								break;
-							}
+							pxr::UsdShadeMaterialBindingAPI::Apply( geomSubset.GetPrim() ).Bind(
+								mat, pxr::UsdShadeTokens->fallbackStrength, purpose
+							);
+							break;
 						}
 					}
 				}
 			}
 		}
-		catch( std::exception &e )
-		{
-				IECore::msg(
-					IECore::Msg::Error, "USDScene::~USDScene",
-					"Failed to write shaders with exception \"{}\"", e.what()
-				);
-		}
+	}
+	catch( std::exception &e )
+	{
+			IECore::msg(
+				IECore::Msg::Error, "USDScene::~USDScene",
+				"Failed to write shaders with exception \"{}\"", e.what()
+			);
 	}
 }
 

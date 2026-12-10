@@ -5877,5 +5877,62 @@ class USDSceneTest( unittest.TestCase ) :
 		self.assertEqual( meshLocation.readAttribute( "surface:geomSubset:redFace", 0 ), networks[0] )
 		self.assertEqual( meshLocation.readAttribute( "surface:geomSubset:blueFace", 0 ), networks[2] )
 
+	def testWriteMaterialBindBeforeMaterial( self ) :
+
+		# A location may be written before the material prim it is bound to,
+		# as happens when it comes first in the hierarchy.
+
+		fileName = os.path.join( self.temporaryDirectory(), "materialBindBeforeMaterial.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = { "surface" : IECoreScene.Shader( "UsdPreviewSurface", "surface", { "diffuseColor" : imath.Color3f( 1, 0, 0 ) } ) },
+			output = ( "surface", "surface" )
+		)
+		otherNetwork = IECoreScene.ShaderNetwork(
+			shaders = { "surface" : IECoreScene.Shader( "UsdPreviewSurface", "surface", { "diffuseColor" : imath.Color3f( 0, 1, 0 ) } ) },
+			output = ( "surface", "surface" )
+		)
+
+		mesh = IECoreScene.MeshPrimitive.createBox( imath.Box3f( imath.V3f( 0 ), imath.V3f( 1 ) ) )
+		for name, surface in [ ( "matching", network ), ( "notMatching", otherNetwork ) ] :
+			location = root.createChild( name )
+			location.writeObject( mesh, 0 )
+			location.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/material" ), 0 )
+			location.writeAttribute( "surface", surface, 0 )
+			del location
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		material = materials.createChild( "material" )
+		material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+		material.writeAttribute( "surface", network, 0 )
+
+		with IECore.CapturingMessageHandler() as mh :
+			del material, materials, root
+
+		# The matching location is bound to the material prim, and the other
+		# gets its own material, as before.
+
+		self.assertEqual(
+			[ m.message for m in mh.messages ],
+			[
+				'Unable to bind material "/materials/material" to "/notMatching" as they do not match.',
+				'Generating unique materials for "/notMatching" (see warnings above).',
+			]
+		)
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		matching = pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( "/matching" ) ).GetDirectBinding()
+		self.assertEqual( matching.GetMaterialPath(), "/materials/material" )
+		self.assertFalse( stage.GetPrimAtPath( "/matching/materials" ) )
+
+		notMatching = pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( "/notMatching" ) ).GetDirectBinding()
+		self.assertTrue( notMatching.GetMaterialPath().HasPrefix( "/notMatching/materials" ) )
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		self.assertEqual( root.child( "matching" ).readAttribute( "surface", 0 ), network )
+		self.assertEqual( root.child( "notMatching" ).readAttribute( "surface", 0 ), otherNetwork )
+
 if __name__ == "__main__":
 	unittest.main()

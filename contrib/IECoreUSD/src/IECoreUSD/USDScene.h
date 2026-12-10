@@ -132,6 +132,11 @@ class USDScene : public IECoreScene::SceneInterface
 		using MaterialBinds = boost::container::flat_map<pxr::TfToken, pxr::SdfPath>;
 		MaterialBinds m_materialBinds;
 
+		// Writes `materials` for `prim`, binding it to the materials in `materialBinds` where
+		// they match. Called on destruction, or by IO once the whole scene has been written
+		// for locations with `materialBinds`, so that the bound material prims exist.
+		static void writeMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials, MaterialBinds materialBinds );
+
 };
 
 IE_CORE_DECLAREPTR( USDScene )
