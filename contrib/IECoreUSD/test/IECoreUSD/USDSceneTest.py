@@ -3213,6 +3213,70 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertEqual( root.child( "shaderLocation" ).readAttribute( "ri:surface", 0 ), rmanNetworkWithoutTypePrefix )
 
+	def testMaterialXShaderIds( self ) :
+
+		# MaterialX shaders must be written with the bare node definition name as
+		# their id, as that is what other applications look up in the Sdr registry.
+
+		fileName = os.path.join( self.temporaryDirectory(), "mtlxShaderIds.usda" )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = {
+				"surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface", { "base" : 0.8 } ),
+				"image" : IECoreScene.Shader( "ND_image_color3", "mtlx:surface", { "file" : "texture.png" } ),
+			},
+			connections = [
+				( ( "image", "out" ), ( "surface", "base_color" ) ),
+			],
+			output = ( "surface", "out" )
+		)
+
+		displacementNetwork = IECoreScene.ShaderNetwork(
+			shaders = {
+				"displacement" : IECoreScene.Shader( "ND_displacement_float", "mtlx:displacement", { "scale" : 0.5 } ),
+			},
+			output = ( "displacement", "out" )
+		)
+
+		writerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		shaderLocation = writerRoot.createChild( "shaderLocation" )
+		shaderLocation.writeAttribute( "mtlx:surface", network, 0 )
+		shaderLocation.writeAttribute( "mtlx:displacement", displacementNetwork, 0 )
+		del writerRoot, shaderLocation
+
+		# Read via USD API
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mat = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/shaderLocation" ) ] )[0][0]
+
+		surfaceUsd = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:surface" ).GetConnectedSource()[0].GetPrim() )
+		self.assertEqual( surfaceUsd.GetShaderId(), "ND_standard_surface_surfaceshader" )
+		self.assertEqual( mat.ComputeSurfaceSource( "mtlx" )[0].GetPrim(), surfaceUsd.GetPrim() )
+
+		imageUsd = pxr.UsdShade.Shader( surfaceUsd.GetInput( "base_color" ).GetConnectedSource()[0].GetPrim() )
+		self.assertEqual( imageUsd.GetShaderId(), "ND_image_color3" )
+
+		displacementUsd = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:displacement" ).GetConnectedSource()[0].GetPrim() )
+		self.assertEqual( displacementUsd.GetShaderId(), "ND_displacement_float" )
+
+		# Read via SceneInterface. The `mtlx:` shader type isn't stored in the file, so
+		# shaders come back with the default `surface` type, but the attribute names
+		# and shader names round-trip.
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		location = root.child( "shaderLocation" )
+		self.assertEqual( set( location.attributeNames() ), { "mtlx:surface", "mtlx:displacement" } )
+
+		readNetwork = location.readAttribute( "mtlx:surface", 0 )
+		self.assertEqual( readNetwork.getOutput(), IECoreScene.ShaderNetwork.Parameter( "surface", "out" ) )
+		self.assertEqual( readNetwork.getShader( "surface" ).name, "ND_standard_surface_surfaceshader" )
+		self.assertEqual( readNetwork.getShader( "surface" ).type, "surface" )
+		self.assertEqual( readNetwork.getShader( "image" ).name, "ND_image_color3" )
+		self.assertEqual( readNetwork.inputConnections( "surface" ), network.inputConnections( "surface" ) )
+
+		readDisplacement = location.readAttribute( "mtlx:displacement", 0 )
+		self.assertEqual( readDisplacement.getShader( "displacement" ).name, "ND_displacement_float" )
+
 	def testManyShaders( self ) :
 
 		# Write shaders

@@ -441,6 +441,14 @@ pxr::UsdShadeConnectableAPI createShaderPrim( const IECoreScene::Shader *shader,
 		// clashes with the names of other shaders.
 		usdShader.SetShaderId( pxr::TfToken( "arnold:" + shader->getName() ) );
 	}
+	else if( boost::starts_with( shader->getType(), "mtlx:" ) )
+	{
+		// MaterialX node definitions are registered in the Sdr registry by
+		// their bare name, eg. `ND_standard_surface_surfaceshader`, with a
+		// `mtlx` source type. The material output (eg. `outputs:mtlx:surface`)
+		// already identifies the render context, so no prefix is needed.
+		usdShader.SetShaderId( pxr::TfToken( shader->getName() ) );
+	}
 	else if(
 		boost::starts_with( shader->getType(), "osl:" ) &&
 		writeConformantOSLShaders()
