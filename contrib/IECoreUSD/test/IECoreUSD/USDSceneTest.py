@@ -4034,7 +4034,8 @@ class USDSceneTest( unittest.TestCase ) :
 		meshLightXForm = root.child( "meshLight" )
 
 		self.assertEqual( meshLightXForm.attributeNames(), [] )
-		self.assertEqual( meshLightXForm.childNames(), ["meshLightMesh"] )
+		# Material prims are locations, unless they are in a `cortex_autoMaterials` Scope.
+		self.assertEqual( meshLightXForm.childNames(), ["previewMaterial", "meshLightMesh"] )
 
 		meshLight = meshLightXForm.child( "meshLightMesh" )
 
@@ -5784,6 +5785,97 @@ class USDSceneTest( unittest.TestCase ) :
 		self.assertEqual( meshSubsetNonOverlapping, meshSubsetNonOverlapping2 )
 		self.assertEqual( meshSubsetPartition, meshSubsetPartition2 )
 
+
+	def testWriteLightInScope( self ) :
+
+		# Lights inside a Scope must still be written as lights, not as
+		# Material prims.
+
+		fileName = os.path.join( self.temporaryDirectory(), "lightInScope.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		lights = root.createChild( "lights" )
+		lights.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		light = lights.createChild( "light" )
+		light.writeAttribute(
+			"light",
+			IECoreScene.ShaderNetwork(
+				shaders = { "output" : IECoreScene.Shader( "SphereLight", "light", { "radius" : 2.0 } ) },
+				output = "output"
+			),
+			0
+		)
+
+		del light, lights, root
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		prim = stage.GetPrimAtPath( "/lights/light" )
+		self.assertTrue( prim.IsA( pxr.UsdLux.SphereLight ) )
+		self.assertFalse( prim.IsA( pxr.UsdShade.Material ) )
+		self.assertEqual( pxr.UsdLux.SphereLight( prim ).GetRadiusAttr().Get(), 2.0 )
+
+	def testWriteMaterialBindWithGeomSubsets( self ) :
+
+		# A location bound to a material prim can also have GeomSubset materials.
+		# The binding applies to the whole location, and the GeomSubset materials
+		# must still be written and bound to their subsets.
+
+		fileName = os.path.join( self.temporaryDirectory(), "materialBindWithGeomSubsets.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		networks = []
+		for c in [ imath.Color3f( 1, 0, 0 ), imath.Color3f( 0, 1, 0 ), imath.Color3f( 0, 0, 1 ) ] :
+			networks.append(
+				IECoreScene.ShaderNetwork(
+					shaders = { "surface" : IECoreScene.Shader( "UsdPreviewSurface", "surface", { "diffuseColor" : c } ) },
+					output = ( "surface", "surface" )
+				)
+			)
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		material = materials.createChild( "material" )
+		material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+		material.writeAttribute( "surface", networks[1], 0 )
+
+		mesh = IECoreScene.MeshPrimitive.createBox( imath.Box3f( imath.V3f( 0 ), imath.V3f( 1 ) ) )
+		mesh["geomSubset:materialBind"] = IECoreScene.PrimitiveVariable(
+			IECoreScene.PrimitiveVariable.Interpolation.Uniform,
+			IECore.StringVectorData( [ "", "redFace", "blueFace" ] ),
+			IECore.IntVectorData( [ 1, 1, 0, 0, 2, 2 ] )
+		)
+		meshLocation = root.createChild( "mesh" )
+		meshLocation.writeObject( mesh, 0 )
+		meshLocation.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/material" ), 0 )
+		meshLocation.writeAttribute( "surface", networks[1], 0 )
+		meshLocation.writeAttribute( "surface:geomSubset:redFace", networks[0], 0 )
+		meshLocation.writeAttribute( "surface:geomSubset:blueFace", networks[2], 0 )
+
+		del meshLocation, material, materials, root
+
+		# The whole mesh is bound to the material prim, and each subset to its own material.
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		meshPrim = stage.GetPrimAtPath( "/mesh" )
+		self.assertEqual(
+			pxr.UsdShade.MaterialBindingAPI( meshPrim ).GetDirectBinding().GetMaterialPath(), "/materials/material"
+		)
+
+		subsets = pxr.UsdGeom.Subset.GetGeomSubsets( pxr.UsdGeom.Imageable( meshPrim ), pxr.UsdGeom.Tokens.face, pxr.UsdShade.Tokens.materialBind )
+		self.assertEqual( [ s.GetPrim().GetName() for s in subsets ], [ "redFace", "blueFace" ] )
+		for subset in subsets :
+			material = pxr.UsdShade.MaterialBindingAPI( subset.GetPrim() ).GetDirectBinding().GetMaterial()
+			self.assertTrue( material )
+			self.assertNotEqual( material.GetPath(), "/materials/material" )
+
+		# And they read back.
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		meshLocation = root.child( "mesh" )
+		self.assertEqual( meshLocation.readAttribute( "usd:material:binding", 0 ).value, "/materials/material" )
+		self.assertEqual( meshLocation.readAttribute( "surface", 0 ), networks[1] )
+		self.assertEqual( meshLocation.readAttribute( "surface:geomSubset:redFace", 0 ), networks[0] )
+		self.assertEqual( meshLocation.readAttribute( "surface:geomSubset:blueFace", 0 ), networks[2] )
 
 if __name__ == "__main__":
 	unittest.main()
