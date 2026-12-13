@@ -3201,6 +3201,44 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertEqual( root.child( "shaderLocation" ).readAttribute( "ri:surface", 0 ), rmanNetworkWithoutTypePrefix )
 
+	def testColorSpaceFromStringData( self ) :
+
+		# Reading gives `InternedStringData` for `<name>_colorspace`, but
+		# a value set from a string plug in Gaffer is `StringData`. Both
+		# must be written as the input's colour space.
+
+		fileName = os.path.join( self.temporaryDirectory(), "colorSpace.usda" )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = {
+				"surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface" ),
+				"image" : IECoreScene.Shader(
+					"ND_image_color3", "mtlx:shader",
+					{ "file" : "texture.png", "file_colorspace" : IECore.StringData( "srgb_texture" ) }
+				),
+			},
+			connections = [
+				( ( "image", "out" ), ( "surface", "base_color" ) ),
+			],
+			output = ( "surface", "out" )
+		)
+
+		writerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		shaderLocation = writerRoot.createChild( "shaderLocation" )
+		shaderLocation.writeAttribute( "mtlx:surface", network, 0 )
+		del writerRoot, shaderLocation
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mat = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/shaderLocation" ) ] )[0][0]
+		surfaceUsd = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:surface" ).GetConnectedSource()[0].GetPrim() )
+		imageUsd = surfaceUsd.GetInput( "base_color" ).GetConnectedSource()[0].GetPrim()
+		self.assertEqual( imageUsd.GetAttribute( "inputs:file" ).GetColorSpace(), "srgb_texture" )
+		self.assertFalse( imageUsd.HasAttribute( "inputs:file_colorspace" ) )
+
+		readerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		readNetwork = readerRoot.child( "shaderLocation" ).readAttribute( "mtlx:surface", 0 )
+		self.assertEqual( readNetwork.getShader( "image" ).parameters["file_colorspace"], IECore.InternedStringData( "srgb_texture" ) )
+
 	def testMaterialXShaderIds( self ) :
 
 		# MaterialX shaders must be written with the bare node definition name as

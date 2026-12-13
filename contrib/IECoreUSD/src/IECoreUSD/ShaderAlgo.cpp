@@ -542,9 +542,15 @@ void writeShaderParameterValues( const IECoreScene::Shader *shader, pxr::UsdShad
 		auto it = shader->parameters().find( p.first.string() + "_colorspace" );
 		if( it != shader->parameters().end() )
 		{
+			// Reading gives `InternedStringData`, but a parameter set from a
+			// string plug (as in Gaffer) is `StringData`.
 			if( auto *s = IECore::runTimeCast<IECore::InternedStringData>( it->second.get() ) )
 			{
 				pxr::UsdAttribute( input ).SetColorSpace( pxr::TfToken( s->readable().string() ) );
+			}
+			else if( auto *s = IECore::runTimeCast<IECore::StringData>( it->second.get() ) )
+			{
+				pxr::UsdAttribute( input ).SetColorSpace( pxr::TfToken( s->readable() ) );
 			}
 		}
 
