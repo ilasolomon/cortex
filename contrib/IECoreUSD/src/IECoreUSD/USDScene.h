@@ -136,6 +136,10 @@ class USDScene : public IECoreScene::SceneInterface
 		// they match. Called on destruction, or by IO once the whole scene has been written
 		// for locations with `materialBinds`, so that the bound material prims exist.
 		static void writeMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials, MaterialBinds materialBinds );
+		/// Returns `materials` without the whole-location networks that match
+		/// the material bound to the nearest ancestor of `prim` for the same
+		/// purpose. Those are inherited copies, as given by reading USD.
+		static Materials removeInheritedMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials );
 
 };
 

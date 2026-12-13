@@ -4614,6 +4614,119 @@ class USDSceneTest( unittest.TestCase ) :
 		shader2 = instance2.readAttribute( "surface", 0.0, _copy = False )
 		self.assertTrue( shader1.isSame( shader2 ) )
 
+	def testWritePurposeBindingToAllPurposeMaterial( self ) :
+
+		# This is what reading USD gives for a location bound with
+		# `material:binding:full` : the material's networks are all-purpose,
+		# and the bound location has copies named with the purpose. Writing
+		# it back must keep the binding to the original material, not make
+		# a new one.
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = { "surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface", { "base" : IECore.FloatData( 0.5 ) } ) },
+			output = IECoreScene.ShaderNetwork.Parameter( "surface", "out" )
+		)
+
+		fileName = os.path.join( self.temporaryDirectory(), "purposeBinding.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		material = materials.createChild( "material" )
+		material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+		material.writeAttribute( "mtlx:surface", network, 0 )
+
+		group = root.createChild( "group" )
+		group.writeAttribute( "mtlx:surface:full", network, 0 )
+		group.writeAttribute( "usd:material:binding:full", IECore.StringData( "/materials/material" ), 0 )
+		child = group.createChild( "child" )
+		child.writeAttribute( "mtlx:surface:full", network, 0 )
+		child.writeObject( IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) ), 0 )
+
+		del root, materials, material, group, child
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		groupPrim = stage.GetPrimAtPath( "/group" )
+		binding = pxr.UsdShade.MaterialBindingAPI( groupPrim ).GetDirectBinding( pxr.UsdShade.Tokens.full )
+		self.assertEqual( binding.GetMaterialPath(), "/materials/material" )
+		self.assertFalse( stage.GetPrimAtPath( "/materials" ).GetChildren()[1:] )
+		self.assertFalse( stage.GetPrimAtPath( "/group/materials" ) )
+		self.assertFalse( stage.GetPrimAtPath( "/group/child" ).HasRelationship( "material:binding:full" ) )
+
+	def testWriteNestedBindings( self ) :
+
+		# As read from USD : `/group` is bound to `a`, `/group/child` to `b`,
+		# and every location has copies of the networks it resolves to.
+		# `/group/other` is unbound, but was given its own network, so it is
+		# not inherited and must get a material of its own.
+
+		def network( base ) :
+			return IECoreScene.ShaderNetwork(
+				shaders = { "surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface", { "base" : IECore.FloatData( base ) } ) },
+				output = IECoreScene.ShaderNetwork.Parameter( "surface", "out" )
+			)
+
+		a, b, c = network( 0.1 ), network( 0.2 ), network( 0.3 )
+		plane = IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) )
+
+		fileName = os.path.join( self.temporaryDirectory(), "nestedBindings.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		for name, n in ( ( "a", a ), ( "b", b ) ) :
+			material = materials.createChild( name )
+			material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+			material.writeAttribute( "mtlx:surface", n, 0 )
+			del material
+
+		group = root.createChild( "group" )
+		group.writeAttribute( "mtlx:surface", a, 0 )
+		group.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/a" ), 0 )
+
+		child = group.createChild( "child" )
+		child.writeAttribute( "mtlx:surface", b, 0 )
+		child.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/b" ), 0 )
+		grandChild = child.createChild( "grandChild" )
+		grandChild.writeAttribute( "mtlx:surface", b, 0 )
+		grandChild.writeObject( plane, 0 )
+
+		sibling = group.createChild( "sibling" )
+		sibling.writeAttribute( "mtlx:surface", a, 0 )
+		sibling.writeObject( plane, 0 )
+
+		other = group.createChild( "other" )
+		other.writeAttribute( "mtlx:surface", c, 0 )
+		other.writeObject( plane, 0 )
+
+		del root, materials, group, child, grandChild, sibling, other
+
+		stage = pxr.Usd.Stage.Open( fileName )
+
+		def directBinding( path ) :
+			return pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( path ) ).GetDirectBinding().GetMaterialPath()
+
+		self.assertEqual( directBinding( "/group" ), "/materials/a" )
+		self.assertEqual( directBinding( "/group/child" ), "/materials/b" )
+		self.assertTrue( directBinding( "/group/child/grandChild" ).isEmpty )
+		self.assertTrue( directBinding( "/group/sibling" ).isEmpty )
+
+		# The unbound location with its own network keeps it.
+		otherMaterial = directBinding( "/group/other" )
+		self.assertFalse( otherMaterial.isEmpty )
+		self.assertNotIn( otherMaterial, ( "/materials/a", "/materials/b" ) )
+
+		# Reading back resolves what each location had.
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		for path, n in (
+			( [ "group" ], a ), ( [ "group", "child" ], b ), ( [ "group", "child", "grandChild" ], b ),
+			( [ "group", "sibling" ], a ), ( [ "group", "other" ], c )
+		) :
+			self.assertEqual(
+				root.scene( path ).readAttribute( "mtlx:surface", 0 ).outputShader().parameters["base"],
+				n.outputShader().parameters["base"], str( path )
+			)
+
 	@unittest.skipIf( not haveVDB, "No IECoreVDB" )
 	def testReadUsdVolVolume( self ) :
 

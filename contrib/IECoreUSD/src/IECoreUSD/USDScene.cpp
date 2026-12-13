@@ -90,6 +90,7 @@ IECORE_POP_DEFAULT_VISIBILITY
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <set>
 
 using namespace IECore;
 using namespace IECoreScene;
@@ -717,9 +718,25 @@ class USDScene::IO : public RefCounted
 		{
 			if( m_openMode == IndexedIO::Write )
 			{
+				// Locations with bindings first, so that the bindings are authored
+				// before we look for them on the ancestors of the locations without.
 				for( const auto &pending : m_pendingMaterials )
 				{
-					USDScene::writeMaterials( this, pending.prim, pending.materials, pending.materialBinds );
+					if( pending.materialBinds.size() )
+					{
+						USDScene::writeMaterials( this, pending.prim, pending.materials, pending.materialBinds );
+					}
+				}
+				for( const auto &pending : m_pendingMaterials )
+				{
+					if( !pending.materialBinds.size() )
+					{
+						const Materials materials = USDScene::removeInheritedMaterials( this, pending.prim, pending.materials );
+						if( materials.size() )
+						{
+							USDScene::writeMaterials( this, pending.prim, materials, pending.materialBinds );
+						}
+					}
 				}
 
 				for( auto &tagSet : tagSets )
@@ -883,6 +900,27 @@ class USDScene::IO : public RefCounted
 			writeAccessor.release();
 		}
 
+		// Records that `path` has a material binding, so that its descendants
+		// can tell whether they may inherit their networks from it.
+		void addBoundLocation( const pxr::SdfPath &path )
+		{
+			std::lock_guard<std::mutex> lock( m_boundLocationsMutex );
+			m_boundLocations.insert( path );
+		}
+
+		bool hasBoundAncestor( const pxr::SdfPath &path )
+		{
+			std::lock_guard<std::mutex> lock( m_boundLocationsMutex );
+			for( pxr::SdfPath p = path.GetParentPath(); !p.IsEmpty() && p != pxr::SdfPath::AbsoluteRootPath(); p = p.GetParentPath() )
+			{
+				if( m_boundLocations.count( p ) )
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
 		// Called for locations with material bindings, to write their materials once
 		// the whole scene has been written.
 		void addPendingMaterials( const pxr::UsdPrim &prim, const Materials &materials, const MaterialBinds &materialBinds )
@@ -899,6 +937,15 @@ class USDScene::IO : public RefCounted
 				if( readAccessor->second.contains( purpose ) )
 				{
 					return readAccessor->second.at( purpose );
+				}
+				// A material without networks for this purpose applies to all
+				// purposes, so a location bound to it for `purpose` (whose networks
+				// are named with that purpose, as when read from USD) matches its
+				// all-purpose networks.
+				auto allPurpose = readAccessor->second.find( pxr::UsdShadeTokens->allPurpose );
+				if( allPurpose != readAccessor->second.end() )
+				{
+					return allPurpose->second;
 				}
 			}
 			return IECore::MurmurHash();
@@ -972,6 +1019,8 @@ class USDScene::IO : public RefCounted
 			MaterialBinds materialBinds;
 		};
 		std::mutex m_pendingMaterialsMutex;
+		std::mutex m_boundLocationsMutex;
+		std::set<pxr::SdfPath> m_boundLocations;
 		std::vector<PendingMaterials> m_pendingMaterials;
 
 		// Used to identify a file uniquely ( including between different openings of the same filename,
@@ -1004,15 +1053,64 @@ USDScene::~USDScene()
 		return;
 	}
 
-	if( m_materialBinds.size() && !m_location->prim.IsA<pxr::UsdShadeMaterial>() )
+	if(
+		!m_location->prim.IsA<pxr::UsdShadeMaterial>() &&
+		( m_materialBinds.size() || m_root->hasBoundAncestor( m_location->prim.GetPath() ) )
+	)
 	{
-		// The bound material prims may not have been written yet, so the
-		// materials are written once the whole scene has been.
+		// The bound material prims may not have been written yet, and nor
+		// may the bindings of ancestors that unbound locations inherit their
+		// networks from, so the materials are written once the whole scene
+		// has been.
 		m_root->addPendingMaterials( m_location->prim, m_materials, m_materialBinds );
 		return;
 	}
 
 	writeMaterials( m_root.get(), m_location->prim, m_materials, m_materialBinds );
+}
+
+USDScene::Materials USDScene::removeInheritedMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials )
+{
+	Materials result;
+	for( const auto &[purpose, materialSubsets] : materials )
+	{
+		for( const auto &[materialSubset, material] : materialSubsets )
+		{
+			if( materialSubset.IsEmpty() )
+			{
+				IECore::MurmurHash materialHash;
+				for( const auto &[output, shaderNetwork] : material )
+				{
+					materialHash.append( output );
+					materialHash.append( shaderNetwork->Object::hash() );
+				}
+
+				bool inherited = false;
+				for( pxr::UsdPrim ancestor = prim.GetParent(); ancestor && !ancestor.IsPseudoRoot(); ancestor = ancestor.GetParent() )
+				{
+					// As USD resolves bindings, a binding for the purpose wins, then
+					// the all-purpose binding.
+					const pxr::UsdShadeMaterialBindingAPI bindingAPI( ancestor );
+					pxr::SdfPath boundPath = bindingAPI.GetDirectBinding( purpose ).GetMaterialPath();
+					if( boundPath.IsEmpty() && purpose != pxr::UsdShadeTokens->allPurpose )
+					{
+						boundPath = bindingAPI.GetDirectBinding( pxr::UsdShadeTokens->allPurpose ).GetMaterialPath();
+					}
+					if( !boundPath.IsEmpty() )
+					{
+						inherited = root->getMaterialHash( boundPath, purpose ) == materialHash;
+						break;
+					}
+				}
+				if( inherited )
+				{
+					continue;
+				}
+			}
+			result[purpose][materialSubset] = material;
+		}
+	}
+	return result;
 }
 
 void USDScene::writeMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials, MaterialBinds materialBinds )
@@ -1896,6 +1994,7 @@ void USDScene::writeAttribute( const SceneInterface::Name &name, const Object *a
 		{
 			const auto &[output, purpose, geomSubset] = materialOutputAndPurpose( name.string() );
 			m_materialBinds[purpose] = pxr::SdfPath( stringData->readable() );
+			m_root->addBoundLocation( m_location->prim.GetPath() );
 		}
 	}
 	else if( name.string().find( ':' ) != std::string::npos )
