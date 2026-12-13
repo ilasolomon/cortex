@@ -99,6 +99,8 @@ using namespace IECoreUSD;
 namespace
 {
 
+const pxr::TfToken g_arnoldOptionsTypeName( "ArnoldOptions" );
+
 void append( const pxr::SdfPath &path, IECore::MurmurHash &h )
 {
 	h.append( (uint64_t)pxr::SdfPath::Hash()( path ) );
@@ -743,6 +745,30 @@ class USDScene::IO : public RefCounted
 				{
 					writeSetInternal( root(), pxr::TfToken( tagSet.first.string() ), tagSet.second );
 				}
+
+				// A scene with a single top-level location is an asset rooted
+				// there, so make it the default prim. Then the file can be
+				// referenced without naming a prim.
+				if( !m_stage->HasDefaultPrim() )
+				{
+					pxr::UsdPrim defaultPrim;
+					size_t numTopLevel = 0;
+					for( const auto &child : m_stage->GetPseudoRoot().GetChildren() )
+					{
+						if( child.GetTypeName() == g_arnoldOptionsTypeName )
+						{
+							// Render options written from the scene globals, not a location.
+							continue;
+						}
+						defaultPrim = child;
+						numTopLevel++;
+					}
+					if( numTopLevel == 1 )
+					{
+						m_stage->SetDefaultPrim( defaultPrim );
+					}
+				}
+
 				m_stage->GetRootLayer()->Save();
 			}
 		}
@@ -1978,7 +2004,7 @@ void USDScene::writeAttribute( const SceneInterface::Name &name, const Object *a
 				const IECore::Data *d = IECore::runTimeCast<const Data>( g.second.get() );
 				if( d && boost::algorithm::starts_with( g.first.string(), "option:ai:" ) )
 				{
-					pxr::UsdPrim options = m_root->getStage()->DefinePrim( pxr::SdfPath( "/options" ), pxr::TfToken( "ArnoldOptions" ) );
+					pxr::UsdPrim options = m_root->getStage()->DefinePrim( pxr::SdfPath( "/options" ), g_arnoldOptionsTypeName );
 					pxr::UsdAttribute globalAttribute = options.CreateAttribute(
 						pxr::TfToken( g.first.string().substr( 10 ) ),
 						DataAlgo::valueTypeName( d )

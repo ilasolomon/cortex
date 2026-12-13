@@ -1080,8 +1080,12 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertFalse( e.hasTag('not_found', IECoreScene.SceneInterface.AncestorTag ) )
 
+		# Tags aren't stored on the default prim, as they once were : the
+		# tags read above come from collections on their own prims. The
+		# default prim is only set because `/a` is the single top-level
+		# location.
 		stage = pxr.Usd.Stage.Open( fileName )
-		self.assertFalse( stage.GetDefaultPrim() )
+		self.assertEqual( stage.GetDefaultPrim().GetPath(), "/a" )
 
 	def testSets( self ) :
 
@@ -4726,6 +4730,37 @@ class USDSceneTest( unittest.TestCase ) :
 				root.scene( path ).readAttribute( "mtlx:surface", 0 ).outputShader().parameters["base"],
 				n.outputShader().parameters["base"], str( path )
 			)
+
+	def testWriteDefaultPrim( self ) :
+
+		plane = IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) )
+
+		def write( fileName, rootNames, globals = False ) :
+			fileName = os.path.join( self.temporaryDirectory(), fileName )
+			root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+			if globals :
+				root.writeAttribute( "gaffer:globals", IECore.CompoundObject( { "option:ai:AA_samples" : IECore.IntData( 4 ) } ), 0 )
+			for name in rootNames :
+				root.createChild( name ).createChild( "mesh" ).writeObject( plane, 0 )
+			del root
+			return fileName
+
+		# A single top-level location becomes the default prim, so the
+		# file can be referenced without naming a prim.
+		fileName = write( "single.usda", [ "asset" ] )
+		self.assertEqual( pxr.Usd.Stage.Open( fileName ).GetDefaultPrim().GetPath(), "/asset" )
+
+		stage = pxr.Usd.Stage.CreateInMemory()
+		stage.DefinePrim( "/set/chair" ).GetReferences().AddReference( fileName )
+		self.assertTrue( stage.GetPrimAtPath( "/set/chair/mesh" ) )
+
+		# With several there's no obvious choice, so none is set.
+		self.assertFalse( pxr.Usd.Stage.Open( write( "several.usda", [ "a", "b" ] ) ).HasDefaultPrim() )
+
+		# Render options aren't a location.
+		stage = pxr.Usd.Stage.Open( write( "options.usda", [ "asset" ], globals = True ) )
+		self.assertTrue( stage.GetPrimAtPath( "/options" ) )
+		self.assertEqual( stage.GetDefaultPrim().GetPath(), "/asset" )
 
 	@unittest.skipIf( not haveVDB, "No IECoreVDB" )
 	def testReadUsdVolVolume( self ) :
