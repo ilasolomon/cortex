@@ -2272,7 +2272,10 @@ void USDScene::attributesHash( double time, IECore::MurmurHash &h ) const
 				isSceneChild( binding.GetDirectBinding( purpose ).GetMaterial().GetPrim().GetParent() ) )
 			{
 				haveAttributes = true;
-				break;
+				// The binding is read as the material's path. Inside an
+				// instance, that is the path in this instance, so it differs
+				// between instances that otherwise hash the same.
+				append( binding.GetDirectBinding( purpose ).GetMaterialPath(), h );
 			}
 		}
 	}

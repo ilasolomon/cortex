@@ -4596,10 +4596,19 @@ class USDSceneTest( unittest.TestCase ) :
 		instance1 = root.scene( [ "instance1", "cube" ] )
 		instance2 = root.scene( [ "instance2", "cube" ] )
 
-		self.assertEqual(
+		# Each instance is bound to the material inside itself, so the
+		# binding differs, and so must the attributes hash. Otherwise a
+		# cache keyed by the hash would give both the binding of whichever
+		# was read first.
+
+		self.assertEqual( instance1.readAttribute( "usd:material:binding", 0.0 ), IECore.StringData( "/instance1/redMaterial" ) )
+		self.assertEqual( instance2.readAttribute( "usd:material:binding", 0.0 ), IECore.StringData( "/instance2/redMaterial" ) )
+		self.assertNotEqual(
 			instance1.hash( IECoreScene.SceneInterface.HashType.AttributesHash, 0.0 ),
 			instance2.hash( IECoreScene.SceneInterface.HashType.AttributesHash, 0.0 ),
 		)
+
+		# The material is still loaded once, from the prototype.
 
 		shader1 = instance1.readAttribute( "surface", 0.0, _copy = False )
 		shader2 = instance2.readAttribute( "surface", 0.0, _copy = False )
