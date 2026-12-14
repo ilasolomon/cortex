@@ -3307,6 +3307,42 @@ class USDSceneTest( unittest.TestCase ) :
 		readDisplacement = location.readAttribute( "mtlx:displacement", 0 )
 		self.assertEqual( readDisplacement.getShader( "displacement" ).name, "ND_displacement_float" )
 
+	@unittest.skipIf( pxr.Sdf.FileFormat.FindByExtension( "mtlx" ) is None, "USD has no MaterialX file format plugin" )
+	def testReadMaterialXDocument( self ) :
+
+		# A `.mtlx` file opens directly, through USD's MaterialX file format plugin.
+
+		fileName = os.path.join( self.temporaryDirectory(), "materials.mtlx" )
+		with open( fileName, "w" ) as f :
+			f.write( """<?xml version="1.0"?>
+<materialx version="1.39">
+  <image name="tex" type="color3" nodedef="ND_image_color3">
+    <input name="file" type="filename" value="texture.png" />
+  </image>
+  <standard_surface name="red_surface" type="surfaceshader" nodedef="ND_standard_surface_surfaceshader">
+    <input name="base_color" type="color3" nodename="tex" />
+    <input name="base" type="float" value="0.5" />
+  </standard_surface>
+  <surfacematerial name="red" type="material" nodedef="ND_surfacematerial">
+    <input name="surfaceshader" type="surfaceshader" nodename="red_surface" />
+  </surfacematerial>
+</materialx>
+""" )
+
+		self.assertIn( "mtlx", IECoreScene.SceneInterface.supportedExtensions( IECore.IndexedIO.OpenMode.Read ) )
+		self.assertNotIn( "mtlx", IECoreScene.SceneInterface.supportedExtensions( IECore.IndexedIO.OpenMode.Write ) )
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		material = root.scene( [ "MaterialX", "Materials", "red" ] )
+		self.assertIn( "mtlx:surface", material.attributeNames() )
+
+		network = material.readAttribute( "mtlx:surface", 0 )
+		surface = network.outputShader()
+		self.assertEqual( surface.name, "ND_standard_surface_surfaceshader" )
+		self.assertEqual( surface.parameters["base"], IECore.FloatData( 0.5 ) )
+		image = network.input( ( network.getOutput().shader, "base_color" ) ).shader
+		self.assertEqual( network.getShader( image ).name, "ND_image_color3" )
+
 	def testManyShaders( self ) :
 
 		# Write shaders

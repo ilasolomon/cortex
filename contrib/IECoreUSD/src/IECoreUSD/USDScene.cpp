@@ -2536,5 +2536,9 @@ SceneInterface::FileFormatDescription<USDScene> g_descriptionUSD( ".usd", Indexe
 SceneInterface::FileFormatDescription<USDScene> g_descriptionUSDA( ".usda", IndexedIO::Read | IndexedIO::Write );
 SceneInterface::FileFormatDescription<USDScene> g_descriptionUSDC( ".usdc", IndexedIO::Read | IndexedIO::Write );
 SceneInterface::FileFormatDescription<USDScene> g_descriptionUSDZ( ".usdz", IndexedIO::Read | IndexedIO::Write );
+// MaterialX documents, read through USD's `usdMtlx` file format plugin, which
+// puts their materials under `/MaterialX/Materials`. Read only : the plugin
+// doesn't write.
+SceneInterface::FileFormatDescription<USDScene> g_descriptionMTLX( ".mtlx", IndexedIO::Read );
 
 } // namespace
