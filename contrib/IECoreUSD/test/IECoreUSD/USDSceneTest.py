@@ -3243,6 +3243,94 @@ class USDSceneTest( unittest.TestCase ) :
 		readNetwork = readerRoot.child( "shaderLocation" ).readAttribute( "mtlx:surface", 0 )
 		self.assertEqual( readNetwork.getShader( "image" ).parameters["file_colorspace"], IECore.InternedStringData( "srgb_texture" ) )
 
+	def testMaterialXDefaultsNotWritten( self ) :
+
+		# MaterialX inputs at the default value of their node definition aren't
+		# written, as readers use the defaults for inputs that aren't authored.
+		# Nor are inputs without a default at the empty value of their type, as
+		# Gaffer gives them : writing `texcoord` or `normal` as zero would turn
+		# a geometric property into a constant. Nor are values of connected
+		# inputs.
+
+		if not pxr.Sdr.Registry().GetShaderNodeByIdentifierAndType( "ND_image_color3", "mtlx" ) :
+			self.skipTest( "MaterialX node definitions not available" )
+
+		fileName = os.path.join( self.temporaryDirectory(), "mtlxDefaults.usda" )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = {
+				"surface" : IECoreScene.Shader(
+					"ND_standard_surface_surfaceshader", "mtlx:surface",
+					{
+						"base" : IECore.FloatData( 1.0 ),
+						"base_color" : IECore.Color3fData( imath.Color3f( 0.8 ) ),
+						"specular_roughness" : IECore.FloatData( 0.5 ),
+						"specular_color" : IECore.Color3fData( imath.Color3f( 0.5 ) ),
+						"normal" : IECore.V3fData( imath.V3f( 0 ) ),
+						"tangent" : IECore.V3fData( imath.V3f( 0, 1, 0 ) ),
+					}
+				),
+				"image" : IECoreScene.Shader(
+					"ND_image_color3", "mtlx:shader",
+					{
+						"file" : IECore.StringData( "texture.png" ),
+						"filtertype" : IECore.StringData( "linear" ),
+						"uaddressmode" : IECore.StringData( "clamp" ),
+						"default" : IECore.Color3fData( imath.Color3f( 0 ) ),
+						"texcoord" : IECore.V2fData( imath.V2f( 0 ) ),
+						"layer" : IECore.StringData( "" ),
+					}
+				),
+				"image2" : IECoreScene.Shader(
+					"ND_image_color3", "mtlx:shader",
+					{
+						"default" : IECore.Color3fData( imath.Color3f( 0 ) ),
+						"default_colorspace" : IECore.StringData( "srgb_texture" ),
+					}
+				),
+				# Not a MaterialX definition, so everything is written.
+				"other" : IECoreScene.Shader( "ND_notADefinition", "mtlx:shader", { "a" : IECore.FloatData( 1.0 ) } ),
+				# Not MaterialX, so everything is written.
+				"osl" : IECoreScene.Shader( "ND_image_color3", "osl:shader", { "filtertype" : IECore.StringData( "linear" ) } ),
+			},
+			connections = [
+				( ( "image", "out" ), ( "surface", "base_color" ) ),
+				( ( "image2", "out" ), ( "surface", "specular_color" ) ),
+				( ( "other", "out" ), ( "surface", "coat_color" ) ),
+				( ( "osl", "out" ), ( "surface", "sheen_color" ) ),
+			],
+			output = ( "surface", "out" )
+		)
+
+		writerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		shaderLocation = writerRoot.createChild( "shaderLocation" )
+		shaderLocation.writeAttribute( "mtlx:surface", network, 0 )
+		del writerRoot, shaderLocation
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mat = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/shaderLocation" ) ] )[0][0]
+		surface = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:surface" ).GetConnectedSource()[0].GetPrim() )
+
+		def authoredInputs( shader ) :
+			return {
+				i.GetBaseName() for i in shader.GetInputs()
+				if i.GetAttr().HasAuthoredValue()
+			}
+
+		def source( name ) :
+			return pxr.UsdShade.Shader( surface.GetInput( name ).GetConnectedSource()[0].GetPrim() )
+
+		# Defaults are skipped, but connections are still made.
+		self.assertEqual( authoredInputs( surface ), { "specular_roughness", "tangent" } )
+		self.assertEqual( { i.GetBaseName() for i in surface.GetInputs() }, { "specular_roughness", "tangent", "base_color", "specular_color", "coat_color", "sheen_color" } )
+		self.assertEqual( authoredInputs( source( "base_color" ) ), { "file", "uaddressmode" } )
+		# A default with a colour space is written, to keep the colour space.
+		image2Default = source( "specular_color" ).GetInput( "default" ).GetAttr()
+		self.assertTrue( image2Default.HasAuthoredValue() )
+		self.assertEqual( image2Default.GetColorSpace(), "srgb_texture" )
+		self.assertEqual( authoredInputs( source( "coat_color" ) ), { "a" } )
+		self.assertEqual( authoredInputs( source( "sheen_color" ) ), { "filtertype" } )
+
 	def testMaterialXShaderIds( self ) :
 
 		# MaterialX shaders must be written with the bare node definition name as

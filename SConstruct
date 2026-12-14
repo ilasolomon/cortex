@@ -2121,6 +2121,7 @@ else :
 		"usdSkel",
 		"usdShade",
 		"usdUtils",
+		"sdr",
 		"sdf",
 		"tf",
 		"pcp",
