@@ -11,6 +11,21 @@ Features
   - Added `usd:material:binding` as well as `usd:material:binding:full` and `usd:material:binding:preview` attributes to round-trip material bindings.
   - If the shader networks assigned to the material location matches the shader networks assigned to the location with the binding attribute, a `cortex_autoMaterials` scope won't be created on the location and instead will bind to the material location only to improve round-tripping consistency with other DCCs.
 - IECoreUSD : GeomSubsets support for meshes and material binds.
+- USDScene :
+  - A scene with a single top-level location now sets that prim as the stage's default prim, if it has none, so that the file can be referenced without naming a prim.
+  - Added reading of `.mtlx` files, through USD's `usdMtlx` file format plugin.
+
+Fixes
+-----
+
+- IECoreUSD::ShaderAlgo :
+  - MaterialX shaders are written with their bare node definition names as ids, without the `mtlx:` prefix, so other applications find them in the Sdr registry.
+  - MaterialX inputs at the default of their node definition are no longer written. Inputs with a colour space are always written.
+  - A `<name>_colorspace` parameter holding `StringData` is now written as the input's colour space, as well as `InternedStringData`.
+- USDScene :
+  - Material bindings are now written once the whole scene has been written, so that a location written before its material binds to it instead of getting a unique material.
+  - Material bindings are written back where they were authored. Locations bound for a purpose, and unbound descendants of bound locations, no longer get new materials.
+  - The attributes hash of a location inside an instance now includes its bound material, so instances no longer share one binding.
 
 
 

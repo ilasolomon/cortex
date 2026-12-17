@@ -1,5 +1,60 @@
 ![Cortex](graphics/CortexLogo.svg)
 
+> [!NOTE]
+> **This is a personal project and highly experimental, use at your own risk.**
+> It is the `mtlx-usd-prs` branch of a personal fork, not an official Cortex release. It holds the
+> USD and MaterialX fixes used by [Gaffer[X]](https://github.com/ilasolomon/gaffer/tree/materialx-1.7.8.0),
+> a MaterialX-centric look-dev tool built on Gaffer. See [About this branch](#about-this-branch) below.
+
+## About this branch ##
+
+Based on upstream Cortex `10.7.4.2` (branch `RB-10.7`). Every change is in `IECoreUSD`. The commits are
+kept separate so that they can be offered upstream one by one; this note is its own commit, and isn't
+part of any of them.
+
+The Gaffer[X] build uses this branch's `IECoreUSD` library and Python module in place of those of the
+Cortex bundled with Gaffer's dependencies.
+
+### Credit ###
+
+The first three features below are the work of **Alex Fuller ([boberfly](https://github.com/boberfly))**,
+cherry-picked from his upstream pull requests and adapted to 10.7.4.2. Their commit messages say what
+was adapted.
+
+### What differs from Cortex 10.7.4.2 ###
+
+**From boberfly's pull requests**
+
+- Colour spaces on shader inputs round-trip, as an extra `<name>_colorspace` parameter
+  ([#1453](https://github.com/ImageEngine/cortex/pull/1453)).
+- Material prims round-trip with their bindings ([#1521](https://github.com/ImageEngine/cortex/pull/1521)) :
+  Scope and Material prims keep their schema type in a `usd:schemaType` attribute, Material locations
+  are put in a `__materials` set, and bindings are kept in `usd:material:binding` attributes (with
+  `:full` and `:preview` for purposes). A location whose networks match its bound material binds to it,
+  instead of getting a material of its own in a `cortex_autoMaterials` scope.
+- GeomSubsets on meshes, with their material bindings ([#1530](https://github.com/ImageEngine/cortex/pull/1530)).
+  #1530 was written without #1521, and is integrated with it here.
+
+**Our fixes and additions**
+
+- MaterialX shaders are written with bare ids (`ND_standard_surface_surfaceshader`, not
+  `mtlx:ND_standard_surface_surfaceshader`), as other applications look them up by that name in the
+  Sdr registry.
+- MaterialX inputs at the default of their node definition aren't written, as MaterialX documents
+  don't write them either. Writing `texcoord`, `normal` or `tangent` as zero turned a geometric
+  property into a constant for other applications. Inputs with a colour space are always written.
+- A colour space set as `StringData` (as from a string plug in Gaffer) is written, not only
+  `InternedStringData` as reading gives.
+- Material bindings are written once the whole scene has been written, so a location written before
+  its material is bound to it rather than given a copy of the material.
+- Bindings are written back where they were authored : bound descendants and purpose bindings no
+  longer turn into new materials.
+- The attribute hash of a location inside an instance includes its bound material, so instances no
+  longer share the binding of whichever was read first.
+- A scene with a single top-level location makes that prim the stage's default prim, so the file can
+  be referenced without naming a prim.
+- `.mtlx` files can be read as scenes, through USD's `usdMtlx` plugin (reading only).
+
 
 # Cortex #
 
