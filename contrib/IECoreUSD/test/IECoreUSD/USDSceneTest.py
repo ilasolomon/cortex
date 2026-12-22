@@ -2152,6 +2152,63 @@ class USDSceneTest( unittest.TestCase ) :
 			vertexPlane
 		)
 
+	def testDisplayColorAndOpacityAttributes( self ) :
+
+		# Write single values to the `render:displayColor` and `render:displayOpacity`
+		# attributes. The UsdGeomGprim schema defines the primvars as arrays, so they
+		# must be written as one-element arrays.
+
+		fileName = os.path.join( self.temporaryDirectory(), "displayColorAttribute.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		child = root.createChild( "plane" )
+		child.writeObject( IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) ), 0 )
+		child.writeAttribute( "render:displayColor", IECore.Color3fData( imath.Color3f( 1, 0.5, 0.25 ) ), 0 )
+		child.writeAttribute( "render:displayOpacity", IECore.FloatData( 0.5 ), 0 )
+		child.writeAttribute( "render:notDisplayColor", IECore.Color3fVectorData( [ imath.Color3f( 1 ) ] ), 0 )
+		del root, child
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mesh = pxr.UsdGeom.Mesh( stage.GetPrimAtPath( "/plane" ) )
+		self.assertEqual( mesh.GetDisplayColorPrimvar().GetInterpolation(), "constant" )
+		self.assertEqual( mesh.GetDisplayColorPrimvar().Get( 0 ), pxr.Vt.Vec3fArray( [ pxr.Gf.Vec3f( 1, 0.5, 0.25 ) ] ) )
+		self.assertEqual( mesh.GetDisplayOpacityPrimvar().GetInterpolation(), "constant" )
+		self.assertEqual( mesh.GetDisplayOpacityPrimvar().Get( 0 ), pxr.Vt.FloatArray( [ 0.5 ] ) )
+
+		# Author a USD file the usual way, with one-element arrays, plus a
+		# malformed constant `displayColor` holding two values.
+
+		usdFileName = os.path.join( self.temporaryDirectory(), "displayColorUSD.usda" )
+		stage = pxr.Usd.Stage.CreateNew( usdFileName )
+		curves = pxr.UsdGeom.BasisCurves.Define( stage, "/curves" )
+		curves.CreateDisplayColorPrimvar( "constant" ).Set( pxr.Vt.Vec3fArray( [ pxr.Gf.Vec3f( 0.25, 0.5, 1 ) ] ) )
+		curves.CreateDisplayOpacityPrimvar( "constant" ).Set( pxr.Vt.FloatArray( [ 0.75 ] ) )
+		malformed = pxr.UsdGeom.Mesh.Define( stage, "/malformed" )
+		malformed.CreateDisplayColorPrimvar( "constant" ).Set( pxr.Vt.Vec3fArray( [ pxr.Gf.Vec3f( 1 ), pxr.Gf.Vec3f( 0 ) ] ) )
+		stage.GetRootLayer().Save()
+		del stage
+
+		# Both read back as single values, and other one-element arrays stay arrays.
+
+		with IECore.CapturingMessageHandler() as mh :
+
+			root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+			plane = root.child( "plane" )
+			self.assertEqual( plane.readAttribute( "render:displayColor", 0 ), IECore.Color3fData( imath.Color3f( 1, 0.5, 0.25 ) ) )
+			self.assertEqual( plane.readAttribute( "render:displayOpacity", 0 ), IECore.FloatData( 0.5 ) )
+			self.assertEqual( plane.readAttribute( "render:notDisplayColor", 0 ), IECore.Color3fVectorData( [ imath.Color3f( 1 ) ] ) )
+
+			root = IECoreScene.SceneInterface.create( usdFileName, IECore.IndexedIO.OpenMode.Read )
+			self.assertEqual( root.child( "curves" ).readAttribute( "render:displayColor", 0 ), IECore.Color3fData( imath.Color3f( 0.25, 0.5, 1 ) ) )
+			self.assertEqual( root.child( "curves" ).readAttribute( "render:displayOpacity", 0 ), IECore.FloatData( 0.75 ) )
+
+			# Not a valid constant value, so it is read as it is, without warnings.
+			self.assertEqual(
+				root.child( "malformed" ).readAttribute( "render:displayColor", 0 ),
+				IECore.Color3fVectorData( [ imath.Color3f( 1 ), imath.Color3f( 0 ) ] )
+			)
+
+		self.assertEqual( [ m.message for m in mh.messages ], [] )
+
 	def testCanReferenceTags( self ) :
 
 		# Write "tags.usda" via SceneInterface.

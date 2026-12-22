@@ -54,6 +54,10 @@ was adapted.
 - A scene with a single top-level location makes that prim the stage's default prim, so the file can
   be referenced without naming a prim.
 - `.mtlx` files can be read as scenes, through USD's `usdMtlx` plugin (reading only).
+- The `render:displayColor` and `render:displayOpacity` attributes read a constant one-element
+  `displayColor`/`displayOpacity` primvar as a single value, and a single value is written as a
+  one-element array, as the UsdGeomGprim schema requires. Before, renderers got an array they
+  ignored, and writing a single value failed.
 
 
 # Cortex #

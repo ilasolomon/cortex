@@ -1466,6 +1466,52 @@ const IECore::InternedString g_materialBindingAttributeName( "usd:material:bindi
 const IECore::InternedString g_lightAttributeName( "light" );
 const IECore::InternedString g_doubleSidedAttributeName( "doubleSided" );
 
+// The `displayColor` and `displayOpacity` primvars are arrays in the UsdGeomGprim
+// schema, even when they have constant interpolation and hold a single value.
+// Cortex reads them as primitive variables with a single value (see
+// `PrimitiveAlgo::readPrimitiveVariables()`), and renderers expect the
+// `render:displayColor` and `render:displayOpacity` attributes to hold a single
+// value too, so we convert between the two forms when they are attributes.
+const pxr::TfToken g_displayColorPrimvarName( "displayColor" );
+const pxr::TfToken g_displayOpacityPrimvarName( "displayOpacity" );
+
+bool isSingleValuePrimvar( const pxr::TfToken &primvarName )
+{
+	return primvarName == g_displayColorPrimvarName || primvarName == g_displayOpacityPrimvarName;
+}
+
+IECore::DataPtr readAttributeData( const pxr::UsdAttribute &attribute, pxr::UsdTimeCode time )
+{
+	bool arrayAccepted = true;
+	if( pxr::UsdGeomPrimvar primvar = pxr::UsdGeomPrimvar( attribute ) )
+	{
+		if( isSingleValuePrimvar( primvar.GetPrimvarName() ) )
+		{
+			pxr::VtValue value;
+			arrayAccepted = !( attribute.Get( &value, time ) && value.IsArrayValued() && value.GetArraySize() == 1 );
+		}
+	}
+	return DataAlgo::fromUSD( attribute, time, arrayAccepted );
+}
+
+// Returns the data as a one-element array if it is a single value for a
+// primvar that the schema defines as an array. Otherwise returns `data` as is.
+IECore::ConstDataPtr primvarData( const pxr::TfToken &primvarName, const IECore::Data *data )
+{
+	if( isSingleValuePrimvar( primvarName ) )
+	{
+		if( auto c = runTimeCast<const Color3fData>( data ) )
+		{
+			return new Color3fVectorData( std::vector<Imath::Color3f>( 1, c->readable() ) );
+		}
+		else if( auto f = runTimeCast<const FloatData>( data ) )
+		{
+			return new FloatVectorData( std::vector<float>( 1, f->readable() ) );
+		}
+	}
+	return data;
+}
+
 } // namespace
 
 bool USDScene::hasAttribute( const SceneInterface::Name &name ) const
@@ -1825,7 +1871,7 @@ ConstObjectPtr USDScene::readAttribute( const SceneInterface::Name &name, double
 	}
 	else if( pxr::UsdAttribute attribute = AttributeAlgo::findUSDAttribute( m_location->prim, name.string() ) )
 	{
-		return DataAlgo::fromUSD( attribute, m_root->timeCode( time ) );
+		return readAttributeData( attribute, m_root->timeCode( time ) );
 	}
 	else
 	{
@@ -2030,11 +2076,12 @@ void USDScene::writeAttribute( const SceneInterface::Name &name, const Object *a
 			AttributeAlgo::Name usdName = AttributeAlgo::nameToUSD( name.string() );
 			if ( usdName.isPrimvar )
 			{
+				const IECore::ConstDataPtr primvarValue = primvarData( usdName.name, data );
 				const pxr::UsdGeomPrimvarsAPI primvarsAPI = pxr::UsdGeomPrimvarsAPI( m_location->prim );
 				pxr::UsdGeomPrimvar usdPrimvar = primvarsAPI.CreatePrimvar(
-					usdName.name, DataAlgo::valueTypeName( data ), pxr::UsdGeomTokens->constant
+					usdName.name, DataAlgo::valueTypeName( primvarValue.get() ), pxr::UsdGeomTokens->constant
 				);
-				usdPrimvar.Set( DataAlgo::toUSD( data ), m_root->timeCode( time ) );
+				usdPrimvar.Set( DataAlgo::toUSD( primvarValue.get() ), m_root->timeCode( time ) );
 			}
 			else
 			{

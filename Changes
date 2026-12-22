@@ -26,6 +26,7 @@ Fixes
   - Material bindings are now written once the whole scene has been written, so that a location written before its material binds to it instead of getting a unique material.
   - Material bindings are written back where they were authored. Locations bound for a purpose, and unbound descendants of bound locations, no longer get new materials.
   - The attributes hash of a location inside an instance now includes its bound material, so instances no longer share one binding.
+  - The `render:displayColor` and `render:displayOpacity` attributes are read as single values from constant one-element `displayColor` and `displayOpacity` primvars, and single values are written as one-element arrays, as the UsdGeomGprim schema requires. Writing a single value previously failed with a USD type mismatch.
 
 
 
