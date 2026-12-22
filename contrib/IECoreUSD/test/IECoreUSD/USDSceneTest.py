@@ -1080,8 +1080,12 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertFalse( e.hasTag('not_found', IECoreScene.SceneInterface.AncestorTag ) )
 
+		# Tags aren't stored on the default prim, as they once were : the
+		# tags read above come from collections on their own prims. The
+		# default prim is only set because `/a` is the single top-level
+		# location.
 		stage = pxr.Usd.Stage.Open( fileName )
-		self.assertFalse( stage.GetDefaultPrim() )
+		self.assertEqual( stage.GetDefaultPrim().GetPath(), "/a" )
 
 	def testSets( self ) :
 
@@ -2055,7 +2059,8 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertEqual( root.childNames(), [ "scope" ] )
 		scope = root.child( "scope" )
-		self.assertEqual( scope.attributeNames(), [] )
+		self.assertEqual( scope.attributeNames(), [ "usd:schemaType" ] )
+		self.assertEqual( scope.readAttribute( "usd:schemaType", 0.0 ), IECore.StringData( "Scope" ) )
 		self.assertEqual( scope.readTransformAsMatrix( 0 ), imath.M44d() )
 		self.assertFalse( scope.hasObject() )
 
@@ -2146,6 +2151,63 @@ class USDSceneTest( unittest.TestCase ) :
 			root.child( "vertex" ).readObject( 0 ),
 			vertexPlane
 		)
+
+	def testDisplayColorAndOpacityAttributes( self ) :
+
+		# Write single values to the `render:displayColor` and `render:displayOpacity`
+		# attributes. The UsdGeomGprim schema defines the primvars as arrays, so they
+		# must be written as one-element arrays.
+
+		fileName = os.path.join( self.temporaryDirectory(), "displayColorAttribute.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		child = root.createChild( "plane" )
+		child.writeObject( IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) ), 0 )
+		child.writeAttribute( "render:displayColor", IECore.Color3fData( imath.Color3f( 1, 0.5, 0.25 ) ), 0 )
+		child.writeAttribute( "render:displayOpacity", IECore.FloatData( 0.5 ), 0 )
+		child.writeAttribute( "render:notDisplayColor", IECore.Color3fVectorData( [ imath.Color3f( 1 ) ] ), 0 )
+		del root, child
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mesh = pxr.UsdGeom.Mesh( stage.GetPrimAtPath( "/plane" ) )
+		self.assertEqual( mesh.GetDisplayColorPrimvar().GetInterpolation(), "constant" )
+		self.assertEqual( mesh.GetDisplayColorPrimvar().Get( 0 ), pxr.Vt.Vec3fArray( [ pxr.Gf.Vec3f( 1, 0.5, 0.25 ) ] ) )
+		self.assertEqual( mesh.GetDisplayOpacityPrimvar().GetInterpolation(), "constant" )
+		self.assertEqual( mesh.GetDisplayOpacityPrimvar().Get( 0 ), pxr.Vt.FloatArray( [ 0.5 ] ) )
+
+		# Author a USD file the usual way, with one-element arrays, plus a
+		# malformed constant `displayColor` holding two values.
+
+		usdFileName = os.path.join( self.temporaryDirectory(), "displayColorUSD.usda" )
+		stage = pxr.Usd.Stage.CreateNew( usdFileName )
+		curves = pxr.UsdGeom.BasisCurves.Define( stage, "/curves" )
+		curves.CreateDisplayColorPrimvar( "constant" ).Set( pxr.Vt.Vec3fArray( [ pxr.Gf.Vec3f( 0.25, 0.5, 1 ) ] ) )
+		curves.CreateDisplayOpacityPrimvar( "constant" ).Set( pxr.Vt.FloatArray( [ 0.75 ] ) )
+		malformed = pxr.UsdGeom.Mesh.Define( stage, "/malformed" )
+		malformed.CreateDisplayColorPrimvar( "constant" ).Set( pxr.Vt.Vec3fArray( [ pxr.Gf.Vec3f( 1 ), pxr.Gf.Vec3f( 0 ) ] ) )
+		stage.GetRootLayer().Save()
+		del stage
+
+		# Both read back as single values, and other one-element arrays stay arrays.
+
+		with IECore.CapturingMessageHandler() as mh :
+
+			root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+			plane = root.child( "plane" )
+			self.assertEqual( plane.readAttribute( "render:displayColor", 0 ), IECore.Color3fData( imath.Color3f( 1, 0.5, 0.25 ) ) )
+			self.assertEqual( plane.readAttribute( "render:displayOpacity", 0 ), IECore.FloatData( 0.5 ) )
+			self.assertEqual( plane.readAttribute( "render:notDisplayColor", 0 ), IECore.Color3fVectorData( [ imath.Color3f( 1 ) ] ) )
+
+			root = IECoreScene.SceneInterface.create( usdFileName, IECore.IndexedIO.OpenMode.Read )
+			self.assertEqual( root.child( "curves" ).readAttribute( "render:displayColor", 0 ), IECore.Color3fData( imath.Color3f( 0.25, 0.5, 1 ) ) )
+			self.assertEqual( root.child( "curves" ).readAttribute( "render:displayOpacity", 0 ), IECore.FloatData( 0.75 ) )
+
+			# Not a valid constant value, so it is read as it is, without warnings.
+			self.assertEqual(
+				root.child( "malformed" ).readAttribute( "render:displayColor", 0 ),
+				IECore.Color3fVectorData( [ imath.Color3f( 1 ), imath.Color3f( 0 ) ] )
+			)
+
+		self.assertEqual( [ m.message for m in mh.messages ], [] )
 
 	def testCanReferenceTags( self ) :
 
@@ -2247,7 +2309,7 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertSetNamesEqual( root.readTags( root.AncestorTag ), [] )
 		self.assertSetNamesEqual( root.readTags( root.LocalTag ), [] )
-		self.assertSetNamesEqual( root.readTags( root.DescendantTag ), allTags + [ "__cameras", "usd:pointInstancers" ] + self.__expectedLightSets() )
+		self.assertSetNamesEqual( root.readTags( root.DescendantTag ), allTags + [ "__cameras", "usd:pointInstancers", "__materials" ] + self.__expectedLightSets() )
 		checkHasTag( root )
 
 		a = root.child( "a" )
@@ -2295,7 +2357,7 @@ class USDSceneTest( unittest.TestCase ) :
 		instancerGroup = group.child( "instancerGroup" )
 		instancer = instancerGroup.child( "instancer" )
 
-		self.assertSetNamesEqual( root.setNames(), [ "__cameras", "usd:pointInstancers" ] + self.__expectedLightSets() )
+		self.assertSetNamesEqual( root.setNames(), [ "__cameras", "usd:pointInstancers", "__materials" ] + self.__expectedLightSets() )
 		self.assertSetNamesEqual( group.setNames(), [] )
 		self.assertSetNamesEqual( camera.setNames(), [] )
 		self.assertSetNamesEqual( instancerGroup.setNames(), [] )
@@ -2317,7 +2379,7 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertSetNamesEqual( root.readTags( root.AncestorTag ), [] )
 		self.assertSetNamesEqual( root.readTags( root.LocalTag ), [] )
-		self.assertSetNamesEqual( root.readTags( root.DescendantTag ), [ "__cameras", "usd:pointInstancers" ] + self.__expectedLightSets() )
+		self.assertSetNamesEqual( root.readTags( root.DescendantTag ), [ "__cameras", "usd:pointInstancers", "__materials" ] + self.__expectedLightSets() )
 
 		self.assertSetNamesEqual( group.readTags( root.AncestorTag ), [] )
 		self.assertSetNamesEqual( group.readTags( root.LocalTag ), [] )
@@ -2947,6 +3009,7 @@ class USDSceneTest( unittest.TestCase ) :
 
 		texture = IECoreScene.Shader( "texture", "ai:shader" )
 		texture.parameters["filename"] = IECore.StringData( "sometexture.tx" )
+		texture.parameters["filename_colorspace"] = IECore.InternedStringData( "ACEScg" )
 
 		oneShaderNetwork = IECoreScene.ShaderNetwork()
 		oneShaderNetwork.addShader( "foo", surface )
@@ -3144,6 +3207,8 @@ class USDSceneTest( unittest.TestCase ) :
 		textureUsd = pxr.UsdShade.Shader( add1Source[0].GetPrim() )
 		self.assertEqual( textureUsd.GetShaderId(), "arnold:texture" )
 		self.assertEqual( textureUsd.GetInput( "filename" ).Get(), "sometexture.tx" )
+		self.assertEqual( add1Source[0].GetPrim().GetAttribute( "inputs:filename" ).GetColorSpace(), "ACEScg" )
+		self.assertEqual( add1Source[0].GetPrim().HasAttribute( "inputs:filename_colorspace" ), False )
 
 
 
@@ -3196,6 +3261,232 @@ class USDSceneTest( unittest.TestCase ) :
 		rmanNetworkWithoutTypePrefix.setOutput( IECoreScene.ShaderNetwork.Parameter( "out", "" ) )
 
 		self.assertEqual( root.child( "shaderLocation" ).readAttribute( "ri:surface", 0 ), rmanNetworkWithoutTypePrefix )
+
+	def testColorSpaceFromStringData( self ) :
+
+		# Reading gives `InternedStringData` for `<name>_colorspace`, but
+		# a value set from a string plug in Gaffer is `StringData`. Both
+		# must be written as the input's colour space.
+
+		fileName = os.path.join( self.temporaryDirectory(), "colorSpace.usda" )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = {
+				"surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface" ),
+				"image" : IECoreScene.Shader(
+					"ND_image_color3", "mtlx:shader",
+					{ "file" : "texture.png", "file_colorspace" : IECore.StringData( "srgb_texture" ) }
+				),
+			},
+			connections = [
+				( ( "image", "out" ), ( "surface", "base_color" ) ),
+			],
+			output = ( "surface", "out" )
+		)
+
+		writerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		shaderLocation = writerRoot.createChild( "shaderLocation" )
+		shaderLocation.writeAttribute( "mtlx:surface", network, 0 )
+		del writerRoot, shaderLocation
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mat = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/shaderLocation" ) ] )[0][0]
+		surfaceUsd = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:surface" ).GetConnectedSource()[0].GetPrim() )
+		imageUsd = surfaceUsd.GetInput( "base_color" ).GetConnectedSource()[0].GetPrim()
+		self.assertEqual( imageUsd.GetAttribute( "inputs:file" ).GetColorSpace(), "srgb_texture" )
+		self.assertFalse( imageUsd.HasAttribute( "inputs:file_colorspace" ) )
+
+		readerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		readNetwork = readerRoot.child( "shaderLocation" ).readAttribute( "mtlx:surface", 0 )
+		self.assertEqual( readNetwork.getShader( "image" ).parameters["file_colorspace"], IECore.InternedStringData( "srgb_texture" ) )
+
+	def testMaterialXDefaultsNotWritten( self ) :
+
+		# MaterialX inputs at the default value of their node definition aren't
+		# written, as readers use the defaults for inputs that aren't authored.
+		# Nor are inputs without a default at the empty value of their type, as
+		# Gaffer gives them : writing `texcoord` or `normal` as zero would turn
+		# a geometric property into a constant. Nor are values of connected
+		# inputs.
+
+		if not pxr.Sdr.Registry().GetShaderNodeByIdentifierAndType( "ND_image_color3", "mtlx" ) :
+			self.skipTest( "MaterialX node definitions not available" )
+
+		fileName = os.path.join( self.temporaryDirectory(), "mtlxDefaults.usda" )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = {
+				"surface" : IECoreScene.Shader(
+					"ND_standard_surface_surfaceshader", "mtlx:surface",
+					{
+						"base" : IECore.FloatData( 1.0 ),
+						"base_color" : IECore.Color3fData( imath.Color3f( 0.8 ) ),
+						"specular_roughness" : IECore.FloatData( 0.5 ),
+						"specular_color" : IECore.Color3fData( imath.Color3f( 0.5 ) ),
+						"normal" : IECore.V3fData( imath.V3f( 0 ) ),
+						"tangent" : IECore.V3fData( imath.V3f( 0, 1, 0 ) ),
+					}
+				),
+				"image" : IECoreScene.Shader(
+					"ND_image_color3", "mtlx:shader",
+					{
+						"file" : IECore.StringData( "texture.png" ),
+						"filtertype" : IECore.StringData( "linear" ),
+						"uaddressmode" : IECore.StringData( "clamp" ),
+						"default" : IECore.Color3fData( imath.Color3f( 0 ) ),
+						"texcoord" : IECore.V2fData( imath.V2f( 0 ) ),
+						"layer" : IECore.StringData( "" ),
+					}
+				),
+				"image2" : IECoreScene.Shader(
+					"ND_image_color3", "mtlx:shader",
+					{
+						"default" : IECore.Color3fData( imath.Color3f( 0 ) ),
+						"default_colorspace" : IECore.StringData( "srgb_texture" ),
+					}
+				),
+				# Not a MaterialX definition, so everything is written.
+				"other" : IECoreScene.Shader( "ND_notADefinition", "mtlx:shader", { "a" : IECore.FloatData( 1.0 ) } ),
+				# Not MaterialX, so everything is written.
+				"osl" : IECoreScene.Shader( "ND_image_color3", "osl:shader", { "filtertype" : IECore.StringData( "linear" ) } ),
+			},
+			connections = [
+				( ( "image", "out" ), ( "surface", "base_color" ) ),
+				( ( "image2", "out" ), ( "surface", "specular_color" ) ),
+				( ( "other", "out" ), ( "surface", "coat_color" ) ),
+				( ( "osl", "out" ), ( "surface", "sheen_color" ) ),
+			],
+			output = ( "surface", "out" )
+		)
+
+		writerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		shaderLocation = writerRoot.createChild( "shaderLocation" )
+		shaderLocation.writeAttribute( "mtlx:surface", network, 0 )
+		del writerRoot, shaderLocation
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mat = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/shaderLocation" ) ] )[0][0]
+		surface = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:surface" ).GetConnectedSource()[0].GetPrim() )
+
+		def authoredInputs( shader ) :
+			return {
+				i.GetBaseName() for i in shader.GetInputs()
+				if i.GetAttr().HasAuthoredValue()
+			}
+
+		def source( name ) :
+			return pxr.UsdShade.Shader( surface.GetInput( name ).GetConnectedSource()[0].GetPrim() )
+
+		# Defaults are skipped, but connections are still made.
+		self.assertEqual( authoredInputs( surface ), { "specular_roughness", "tangent" } )
+		self.assertEqual( { i.GetBaseName() for i in surface.GetInputs() }, { "specular_roughness", "tangent", "base_color", "specular_color", "coat_color", "sheen_color" } )
+		self.assertEqual( authoredInputs( source( "base_color" ) ), { "file", "uaddressmode" } )
+		# A default with a colour space is written, to keep the colour space.
+		image2Default = source( "specular_color" ).GetInput( "default" ).GetAttr()
+		self.assertTrue( image2Default.HasAuthoredValue() )
+		self.assertEqual( image2Default.GetColorSpace(), "srgb_texture" )
+		self.assertEqual( authoredInputs( source( "coat_color" ) ), { "a" } )
+		self.assertEqual( authoredInputs( source( "sheen_color" ) ), { "filtertype" } )
+
+	def testMaterialXShaderIds( self ) :
+
+		# MaterialX shaders must be written with the bare node definition name as
+		# their id, as that is what other applications look up in the Sdr registry.
+
+		fileName = os.path.join( self.temporaryDirectory(), "mtlxShaderIds.usda" )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = {
+				"surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface", { "base" : 0.8 } ),
+				"image" : IECoreScene.Shader( "ND_image_color3", "mtlx:surface", { "file" : "texture.png" } ),
+			},
+			connections = [
+				( ( "image", "out" ), ( "surface", "base_color" ) ),
+			],
+			output = ( "surface", "out" )
+		)
+
+		displacementNetwork = IECoreScene.ShaderNetwork(
+			shaders = {
+				"displacement" : IECoreScene.Shader( "ND_displacement_float", "mtlx:displacement", { "scale" : 0.5 } ),
+			},
+			output = ( "displacement", "out" )
+		)
+
+		writerRoot = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+		shaderLocation = writerRoot.createChild( "shaderLocation" )
+		shaderLocation.writeAttribute( "mtlx:surface", network, 0 )
+		shaderLocation.writeAttribute( "mtlx:displacement", displacementNetwork, 0 )
+		del writerRoot, shaderLocation
+
+		# Read via USD API
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		mat = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/shaderLocation" ) ] )[0][0]
+
+		surfaceUsd = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:surface" ).GetConnectedSource()[0].GetPrim() )
+		self.assertEqual( surfaceUsd.GetShaderId(), "ND_standard_surface_surfaceshader" )
+		self.assertEqual( mat.ComputeSurfaceSource( "mtlx" )[0].GetPrim(), surfaceUsd.GetPrim() )
+
+		imageUsd = pxr.UsdShade.Shader( surfaceUsd.GetInput( "base_color" ).GetConnectedSource()[0].GetPrim() )
+		self.assertEqual( imageUsd.GetShaderId(), "ND_image_color3" )
+
+		displacementUsd = pxr.UsdShade.Shader( mat.GetOutput( "mtlx:displacement" ).GetConnectedSource()[0].GetPrim() )
+		self.assertEqual( displacementUsd.GetShaderId(), "ND_displacement_float" )
+
+		# Read via SceneInterface. The `mtlx:` shader type isn't stored in the file, so
+		# shaders come back with the default `surface` type, but the attribute names
+		# and shader names round-trip.
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		location = root.child( "shaderLocation" )
+		self.assertEqual( set( location.attributeNames() ), { "mtlx:surface", "mtlx:displacement" } )
+
+		readNetwork = location.readAttribute( "mtlx:surface", 0 )
+		self.assertEqual( readNetwork.getOutput(), IECoreScene.ShaderNetwork.Parameter( "surface", "out" ) )
+		self.assertEqual( readNetwork.getShader( "surface" ).name, "ND_standard_surface_surfaceshader" )
+		self.assertEqual( readNetwork.getShader( "surface" ).type, "surface" )
+		self.assertEqual( readNetwork.getShader( "image" ).name, "ND_image_color3" )
+		self.assertEqual( readNetwork.inputConnections( "surface" ), network.inputConnections( "surface" ) )
+
+		readDisplacement = location.readAttribute( "mtlx:displacement", 0 )
+		self.assertEqual( readDisplacement.getShader( "displacement" ).name, "ND_displacement_float" )
+
+	@unittest.skipIf( pxr.Sdf.FileFormat.FindByExtension( "mtlx" ) is None, "USD has no MaterialX file format plugin" )
+	def testReadMaterialXDocument( self ) :
+
+		# A `.mtlx` file opens directly, through USD's MaterialX file format plugin.
+
+		fileName = os.path.join( self.temporaryDirectory(), "materials.mtlx" )
+		with open( fileName, "w" ) as f :
+			f.write( """<?xml version="1.0"?>
+<materialx version="1.39">
+  <image name="tex" type="color3" nodedef="ND_image_color3">
+    <input name="file" type="filename" value="texture.png" />
+  </image>
+  <standard_surface name="red_surface" type="surfaceshader" nodedef="ND_standard_surface_surfaceshader">
+    <input name="base_color" type="color3" nodename="tex" />
+    <input name="base" type="float" value="0.5" />
+  </standard_surface>
+  <surfacematerial name="red" type="material" nodedef="ND_surfacematerial">
+    <input name="surfaceshader" type="surfaceshader" nodename="red_surface" />
+  </surfacematerial>
+</materialx>
+""" )
+
+		self.assertIn( "mtlx", IECoreScene.SceneInterface.supportedExtensions( IECore.IndexedIO.OpenMode.Read ) )
+		self.assertNotIn( "mtlx", IECoreScene.SceneInterface.supportedExtensions( IECore.IndexedIO.OpenMode.Write ) )
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		material = root.scene( [ "MaterialX", "Materials", "red" ] )
+		self.assertIn( "mtlx:surface", material.attributeNames() )
+
+		network = material.readAttribute( "mtlx:surface", 0 )
+		surface = network.outputShader()
+		self.assertEqual( surface.name, "ND_standard_surface_surfaceshader" )
+		self.assertEqual( surface.parameters["base"], IECore.FloatData( 0.5 ) )
+		image = network.input( ( network.getOutput().shader, "base_color" ) ).shader
+		self.assertEqual( network.getShader( image ).name, "ND_image_color3" )
 
 	def testManyShaders( self ) :
 
@@ -3441,6 +3732,15 @@ class USDSceneTest( unittest.TestCase ) :
 		self.assertEqual(
 			os.path.normcase( os.path.normpath( network.getShader( "udimTexture" ).parameters["file"].value ) ),
 			os.path.normcase( os.path.normpath( "/full/path/to/myTexture.<UDIM>.tx" ) )
+		)
+		self.assertEqual(
+			network.getShader( "relativeTexture" ).parameters["file_colorspace"].value, "ACEScg"
+		)
+		self.assertEqual(
+			network.getShader( "relativeUDIMTexture" ).parameters["file_colorspace"].value, "lin_rec709_scene"
+		)
+		self.assertEqual(
+			network.getShader( "udimTexture" ).parameters["file_colorspace"].value, "srgb_rec709_scene"
 		)
 
 	def testExposedShaderInput( self ) :
@@ -3941,7 +4241,8 @@ class USDSceneTest( unittest.TestCase ) :
 		meshLightXForm = root.child( "meshLight" )
 
 		self.assertEqual( meshLightXForm.attributeNames(), [] )
-		self.assertEqual( meshLightXForm.childNames(), ["meshLightMesh"] )
+		# Material prims are locations, unless they are in a `cortex_autoMaterials` Scope.
+		self.assertEqual( meshLightXForm.childNames(), ["previewMaterial", "meshLightMesh"] )
 
 		meshLight = meshLightXForm.child( "meshLightMesh" )
 
@@ -4594,14 +4895,167 @@ class USDSceneTest( unittest.TestCase ) :
 		instance1 = root.scene( [ "instance1", "cube" ] )
 		instance2 = root.scene( [ "instance2", "cube" ] )
 
-		self.assertEqual(
+		# Each instance is bound to the material inside itself, so the
+		# binding differs, and so must the attributes hash. Otherwise a
+		# cache keyed by the hash would give both the binding of whichever
+		# was read first.
+
+		self.assertEqual( instance1.readAttribute( "usd:material:binding", 0.0 ), IECore.StringData( "/instance1/redMaterial" ) )
+		self.assertEqual( instance2.readAttribute( "usd:material:binding", 0.0 ), IECore.StringData( "/instance2/redMaterial" ) )
+		self.assertNotEqual(
 			instance1.hash( IECoreScene.SceneInterface.HashType.AttributesHash, 0.0 ),
 			instance2.hash( IECoreScene.SceneInterface.HashType.AttributesHash, 0.0 ),
 		)
 
+		# The material is still loaded once, from the prototype.
+
 		shader1 = instance1.readAttribute( "surface", 0.0, _copy = False )
 		shader2 = instance2.readAttribute( "surface", 0.0, _copy = False )
 		self.assertTrue( shader1.isSame( shader2 ) )
+
+	def testWritePurposeBindingToAllPurposeMaterial( self ) :
+
+		# This is what reading USD gives for a location bound with
+		# `material:binding:full` : the material's networks are all-purpose,
+		# and the bound location has copies named with the purpose. Writing
+		# it back must keep the binding to the original material, not make
+		# a new one.
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = { "surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface", { "base" : IECore.FloatData( 0.5 ) } ) },
+			output = IECoreScene.ShaderNetwork.Parameter( "surface", "out" )
+		)
+
+		fileName = os.path.join( self.temporaryDirectory(), "purposeBinding.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		material = materials.createChild( "material" )
+		material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+		material.writeAttribute( "mtlx:surface", network, 0 )
+
+		group = root.createChild( "group" )
+		group.writeAttribute( "mtlx:surface:full", network, 0 )
+		group.writeAttribute( "usd:material:binding:full", IECore.StringData( "/materials/material" ), 0 )
+		child = group.createChild( "child" )
+		child.writeAttribute( "mtlx:surface:full", network, 0 )
+		child.writeObject( IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) ), 0 )
+
+		del root, materials, material, group, child
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		groupPrim = stage.GetPrimAtPath( "/group" )
+		binding = pxr.UsdShade.MaterialBindingAPI( groupPrim ).GetDirectBinding( pxr.UsdShade.Tokens.full )
+		self.assertEqual( binding.GetMaterialPath(), "/materials/material" )
+		self.assertFalse( stage.GetPrimAtPath( "/materials" ).GetChildren()[1:] )
+		self.assertFalse( stage.GetPrimAtPath( "/group/materials" ) )
+		self.assertFalse( stage.GetPrimAtPath( "/group/child" ).HasRelationship( "material:binding:full" ) )
+
+	def testWriteNestedBindings( self ) :
+
+		# As read from USD : `/group` is bound to `a`, `/group/child` to `b`,
+		# and every location has copies of the networks it resolves to.
+		# `/group/other` is unbound, but was given its own network, so it is
+		# not inherited and must get a material of its own.
+
+		def network( base ) :
+			return IECoreScene.ShaderNetwork(
+				shaders = { "surface" : IECoreScene.Shader( "ND_standard_surface_surfaceshader", "mtlx:surface", { "base" : IECore.FloatData( base ) } ) },
+				output = IECoreScene.ShaderNetwork.Parameter( "surface", "out" )
+			)
+
+		a, b, c = network( 0.1 ), network( 0.2 ), network( 0.3 )
+		plane = IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) )
+
+		fileName = os.path.join( self.temporaryDirectory(), "nestedBindings.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		for name, n in ( ( "a", a ), ( "b", b ) ) :
+			material = materials.createChild( name )
+			material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+			material.writeAttribute( "mtlx:surface", n, 0 )
+			del material
+
+		group = root.createChild( "group" )
+		group.writeAttribute( "mtlx:surface", a, 0 )
+		group.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/a" ), 0 )
+
+		child = group.createChild( "child" )
+		child.writeAttribute( "mtlx:surface", b, 0 )
+		child.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/b" ), 0 )
+		grandChild = child.createChild( "grandChild" )
+		grandChild.writeAttribute( "mtlx:surface", b, 0 )
+		grandChild.writeObject( plane, 0 )
+
+		sibling = group.createChild( "sibling" )
+		sibling.writeAttribute( "mtlx:surface", a, 0 )
+		sibling.writeObject( plane, 0 )
+
+		other = group.createChild( "other" )
+		other.writeAttribute( "mtlx:surface", c, 0 )
+		other.writeObject( plane, 0 )
+
+		del root, materials, group, child, grandChild, sibling, other
+
+		stage = pxr.Usd.Stage.Open( fileName )
+
+		def directBinding( path ) :
+			return pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( path ) ).GetDirectBinding().GetMaterialPath()
+
+		self.assertEqual( directBinding( "/group" ), "/materials/a" )
+		self.assertEqual( directBinding( "/group/child" ), "/materials/b" )
+		self.assertTrue( directBinding( "/group/child/grandChild" ).isEmpty )
+		self.assertTrue( directBinding( "/group/sibling" ).isEmpty )
+
+		# The unbound location with its own network keeps it.
+		otherMaterial = directBinding( "/group/other" )
+		self.assertFalse( otherMaterial.isEmpty )
+		self.assertNotIn( otherMaterial, ( "/materials/a", "/materials/b" ) )
+
+		# Reading back resolves what each location had.
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		for path, n in (
+			( [ "group" ], a ), ( [ "group", "child" ], b ), ( [ "group", "child", "grandChild" ], b ),
+			( [ "group", "sibling" ], a ), ( [ "group", "other" ], c )
+		) :
+			self.assertEqual(
+				root.scene( path ).readAttribute( "mtlx:surface", 0 ).outputShader().parameters["base"],
+				n.outputShader().parameters["base"], str( path )
+			)
+
+	def testWriteDefaultPrim( self ) :
+
+		plane = IECoreScene.MeshPrimitive.createPlane( imath.Box2f( imath.V2f( -1 ), imath.V2f( 1 ) ) )
+
+		def write( fileName, rootNames, globals = False ) :
+			fileName = os.path.join( self.temporaryDirectory(), fileName )
+			root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+			if globals :
+				root.writeAttribute( "gaffer:globals", IECore.CompoundObject( { "option:ai:AA_samples" : IECore.IntData( 4 ) } ), 0 )
+			for name in rootNames :
+				root.createChild( name ).createChild( "mesh" ).writeObject( plane, 0 )
+			del root
+			return fileName
+
+		# A single top-level location becomes the default prim, so the
+		# file can be referenced without naming a prim.
+		fileName = write( "single.usda", [ "asset" ] )
+		self.assertEqual( pxr.Usd.Stage.Open( fileName ).GetDefaultPrim().GetPath(), "/asset" )
+
+		stage = pxr.Usd.Stage.CreateInMemory()
+		stage.DefinePrim( "/set/chair" ).GetReferences().AddReference( fileName )
+		self.assertTrue( stage.GetPrimAtPath( "/set/chair/mesh" ) )
+
+		# With several there's no obvious choice, so none is set.
+		self.assertFalse( pxr.Usd.Stage.Open( write( "several.usda", [ "a", "b" ] ) ).HasDefaultPrim() )
+
+		# Render options aren't a location.
+		stage = pxr.Usd.Stage.Open( write( "options.usda", [ "asset" ], globals = True ) )
+		self.assertTrue( stage.GetPrimAtPath( "/options" ) )
+		self.assertEqual( stage.GetDefaultPrim().GetPath(), "/asset" )
 
 	@unittest.skipIf( not haveVDB, "No IECoreVDB" )
 	def testReadUsdVolVolume( self ) :
@@ -4889,7 +5343,7 @@ class USDSceneTest( unittest.TestCase ) :
 
 		self.assertEqual(
 			set( root.setNames() ),
-			set( expectedSetNames.values() ) | { "__lights", "usd:pointInstancers", "__cameras" }
+			set( expectedSetNames.values() ) | { "__lights", "usd:pointInstancers", "__cameras", "__materials" }
 		)
 
 		for setIndex, setName in enumerate( expectedSetNames.values() ) :
@@ -5481,6 +5935,478 @@ class USDSceneTest( unittest.TestCase ) :
 			with self.subTest( i = i ) :
 				self.assertEqual( list( readPoints[f"radiance:sphericalHarmonicsCoefficients:{i}"].data ), [ imath.V3f( 0.0 ) for i in range( 0, nPoints ) ] )
 		self.assertEqual( list( readPoints[f"radiance:sphericalHarmonicsCoefficients:{nCoefficients + coefficientsOffset}"].data ), [ imath.V3f( i ) for i in range( 0, nPoints ) ] )
+
+	def testWriteSchemaType( self ) :
+
+		# Write via SceneInterface
+
+		fileName = os.path.join( self.temporaryDirectory(), "schemaType.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		# We are only interested in Scope and Material, and "None" would be the default XForm.
+		schemaTypes = ( None, "Scope", "Material" )
+
+		# Use SceneInterface to write values for Schema Type.
+
+		for schemaType in schemaTypes :
+			child = root.createChild( schemaType or "none" )
+			if schemaType is not None :
+				child.writeAttribute( "usd:schemaType", IECore.StringData( schemaType ), 0 )
+			del child
+		del root
+
+		# Verify by reading via USD API.
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		for schemaType in schemaTypes :
+			child = stage.GetPrimAtPath( "/{}".format( schemaType or "none" ) )
+			schemaTypeName = child.GetPrimTypeInfo().GetSchemaTypeName()
+			if schemaType is None :
+				self.assertEqual( schemaTypeName, "Xform" )
+			else :
+				self.assertEqual( schemaTypeName, schemaType )
+
+		# Verify by reading via SceneInterface.
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		for schemaType in schemaTypes :
+			child = root.child( schemaType or "none" )
+			if schemaType is not None :
+				self.assertTrue( child.hasAttribute( "usd:schemaType" ) )
+				self.assertIn( "usd:schemaType", child.attributeNames() )
+				self.assertIsInstance( child.readAttribute( "usd:schemaType", 0 ), IECore.StringData )
+				self.assertEqual( child.readAttribute( "usd:schemaType", 0 ).value, schemaType )
+			else :
+				self.assertFalse( child.hasAttribute( "usd:schemaType" ) )
+				self.assertNotIn( "usd:schemaType", child.attributeNames() )
+				self.assertEqual( child.readAttribute( "usd:schemaType", 0 ), None )
+
+	def testWriteMaterialBind( self ) :
+
+		# Write via SceneInterface
+
+		fileName = os.path.join( self.temporaryDirectory(), "materialBind.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		# Use SceneInterface to write values for Schema Type.
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		material = materials.createChild( "material" )
+		material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+
+		# Create a ShaderNetwork onto the Material.
+
+		network1 = IECoreScene.ShaderNetwork(
+			shaders = {
+				"output" : IECoreScene.Shader(
+					"mySurface", "surface",
+					{
+						"color3fParameter" : imath.Color3f( 1, 2, 3 ),
+					}
+				),
+			},
+			output = "output"
+		)
+		material.writeAttribute( "surface", network1, 0 )
+
+		# Now create a prim with a bind to the Material prim.
+
+		sphere1 = root.createChild( "sphere1" )
+		sphere1.writeObject( IECoreScene.SpherePrimitive( 3.0 ), 0 )
+		sphere1.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/material" ), 0 )
+
+		# A bind and the shader directly assigned, matching hashes should collapse
+		# into a single bind to the original material prim.
+
+		sphere2 = root.createChild( "sphere2" )
+		sphere2.writeObject( IECoreScene.SpherePrimitive( 3.0 ), 0 )
+		sphere2.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/material" ), 0 )
+		sphere2.writeAttribute( "surface", network1, 0 )
+
+		# The shader network doesn't match, so it should reject the assignment
+		# and store a unique material inside a Scope with cortex_autoMaterials set to true.
+
+		network2 = IECoreScene.ShaderNetwork(
+			shaders = {
+				"output" : IECoreScene.Shader(
+					"mySurface", "surface",
+					{
+						"color3fParameter" : imath.Color3f( 9, 9, 9 ),
+					}
+				),
+			},
+			output = "output"
+		)
+
+		sphere3 = root.createChild( "sphere3" )
+		sphere3.writeObject( IECoreScene.SpherePrimitive( 3.0 ), 0 )
+		sphere3.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/material" ), 0 )
+		sphere3.writeAttribute( "surface", network2, 0 )
+
+		del material, materials, sphere1, sphere2, sphere3, root
+
+		# Verify by reading via USD API.
+
+		stage = pxr.Usd.Stage.Open( fileName )
+
+		binding = pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( "/sphere1" ) )
+		self.assertEqual( binding.GetDirectBinding( "" ).GetMaterialPath(), "/materials/material" )
+		self.assertFalse( stage.GetPrimAtPath( "/sphere1/materials" ).IsValid() )
+
+		self.assertEqual( binding.GetDirectBinding( "" ).GetMaterial().GetPrim().GetPrimTypeInfo().GetSchemaTypeName(), "Material" )
+		self.assertEqual( stage.GetPrimAtPath( "/materials" ).GetPrimTypeInfo().GetSchemaTypeName(), "Scope" )
+		self.assertEqual( stage.GetPrimAtPath( "/materials/material" ).GetPrimTypeInfo().GetSchemaTypeName(), "Material" )
+
+		mat1 = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/sphere1" ) ] )[0][0]
+		oneShaderSource = mat1.GetOutput( "surface" ).GetConnectedSource()
+		self.assertEqual( oneShaderSource[1], "DEFAULT_OUTPUT" )
+
+		binding = pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( "/sphere2" ) )
+		self.assertEqual( binding.GetDirectBinding( "" ).GetMaterialPath(), "/materials/material" )
+		self.assertFalse( stage.GetPrimAtPath( "/sphere2/materials" ).IsValid() )
+
+		mat2 = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/sphere2" ) ] )[0][0]
+		oneShaderSource = mat2.GetOutput( "surface" ).GetConnectedSource()
+		self.assertEqual( oneShaderSource[1], "DEFAULT_OUTPUT" )
+
+		binding = pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( "/sphere3" ) )
+		self.assertIn( "/sphere3/materials/material_", str( binding.GetDirectBinding( "" ).GetMaterialPath() ) )
+		self.assertTrue( stage.GetPrimAtPath( "/sphere3/materials" ).IsValid() )
+
+		mat3 = pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ stage.GetPrimAtPath( "/sphere3" ) ] )[0][0]
+		oneShaderSource = mat3.GetOutput( "surface" ).GetConnectedSource()
+		self.assertEqual( oneShaderSource[1], "DEFAULT_OUTPUT" )
+
+		self.assertEqual( mat1.GetPrim().GetPath(), mat2.GetPrim().GetPath() )
+		self.assertNotEqual( mat1.GetPrim().GetPath(), mat3.GetPrim().GetPath() )
+		self.assertNotEqual( mat2.GetPrim().GetPath(), mat3.GetPrim().GetPath() )
+
+		# Verify by reading via SceneInterface.
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+
+		for sphereName in ( "sphere1", "sphere2" ) :
+
+			sphere = root.child( sphereName )
+			self.assertTrue( sphere.hasAttribute( "usd:material:binding" ) )
+			self.assertTrue( sphere.hasAttribute( "surface" ) )
+			self.assertIn( "usd:material:binding", sphere.attributeNames() )
+			self.assertIsInstance( sphere.readAttribute( "usd:material:binding", 0 ), IECore.StringData )
+			self.assertEqual( sphere.readAttribute( "usd:material:binding", 0 ).value, "/materials/material" )
+		
+		# Sphere3 should be using its own unique shader without binding attributes
+
+		sphere = root.child( "sphere3" )
+		self.assertFalse( sphere.hasAttribute( "usd:material:binding" ) )
+		self.assertTrue( sphere.hasAttribute( "surface" ) )
+		self.assertNotIn( "usd:material:binding", sphere.attributeNames() )
+
+		materials = root.child( "materials" )
+		self.assertTrue( materials.hasAttribute( "usd:schemaType" ) )
+		self.assertIn( "usd:schemaType", materials.attributeNames() )
+		self.assertIsInstance( materials.readAttribute( "usd:schemaType", 0 ), IECore.StringData )
+		self.assertEqual( materials.readAttribute( "usd:schemaType", 0 ).value, "Scope" )
+
+		material = materials.child( "material" )
+		self.assertTrue( material.hasAttribute( "usd:schemaType" ) )
+		self.assertIn( "usd:schemaType", material.attributeNames() )
+		self.assertIsInstance( material.readAttribute( "usd:schemaType", 0 ), IECore.StringData )
+		self.assertEqual( material.readAttribute( "usd:schemaType", 0 ).value, "Material" )
+		self.assertFalse( material.hasAttribute( "usd:material:binding" ) )
+		self.assertTrue( material.hasAttribute( "surface" ) )
+
+	def testReadGeomSubsets( self ) :
+
+		root = IECoreScene.SceneInterface.create( os.path.dirname( __file__ ) + "/data/geomSubset.usda", IECore.IndexedIO.OpenMode.Read )
+
+		subsetNonOverlapping = root.child( "meshSubsetNonOverlapping" )
+		self.assertTrue( subsetNonOverlapping.hasObject() )
+		meshSubsetNonOverlapping = subsetNonOverlapping.readObject( 0.0 )
+		self.assertTrue( "surface" in subsetNonOverlapping.attributeNames() )
+		self.assertTrue( "surface:geomSubset:redFace" in subsetNonOverlapping.attributeNames() )
+		self.assertFalse( "surface:geomSubset:greenFace" in subsetNonOverlapping.attributeNames() )
+		self.assertTrue( "surface:geomSubset:blueFace" in subsetNonOverlapping.attributeNames() )
+		self.assertIsInstance( meshSubsetNonOverlapping["geomSubset:materialBind"].data, IECore.StringVectorData )
+		self.assertEqual( meshSubsetNonOverlapping["geomSubset:materialBind"].interpolation, IECoreScene.PrimitiveVariable.Interpolation.Uniform )
+		self.assertTrue( meshSubsetNonOverlapping["geomSubset:materialBind"].indices )
+		self.assertEqual( meshSubsetNonOverlapping["geomSubset:materialBind"].data, IECore.StringVectorData(["", "redFace", "blueFace"]) )
+		self.assertEqual( meshSubsetNonOverlapping["geomSubset:materialBind"].indices, IECore.IntVectorData([1, 1, 0, 0, 2, 2]) )
+		# "Fancy" GeomSubset familyName which doesn't do anything for material binds but should come in.
+		self.assertEqual( meshSubsetNonOverlapping["geomSubset:fancy"].interpolation, IECoreScene.PrimitiveVariable.Interpolation.Uniform )
+		self.assertTrue( meshSubsetNonOverlapping["geomSubset:fancy"].indices )
+		self.assertEqual( meshSubsetNonOverlapping["geomSubset:fancy"].data, IECore.StringVectorData(["fancy1", "fancy2"]) )
+		self.assertEqual( meshSubsetNonOverlapping["geomSubset:fancy"].indices, IECore.IntVectorData([0, 1, 1, 0, 1, 0]) )
+		# GeomSubsets without a familyName shouldn't come through as they're always set to "unrestricted" familyType
+		self.assertFalse( "geomSubset" in meshSubsetNonOverlapping )
+
+		subsetPartition = root.child( "meshSubsetPartition" )
+		self.assertTrue( subsetPartition.hasObject() )
+		meshSubsetPartition = subsetPartition.readObject( 0.0 )
+		self.assertFalse( "surface" in subsetPartition.attributeNames() )
+		self.assertTrue( "surface:geomSubset:redFace" in subsetPartition.attributeNames() )
+		self.assertTrue( "surface:geomSubset:greenFace" in subsetPartition.attributeNames() )
+		self.assertTrue( "surface:geomSubset:blueFace" in subsetPartition.attributeNames() )
+		self.assertIsInstance( meshSubsetPartition["geomSubset:materialBind"].data, IECore.StringVectorData )
+		self.assertEqual( meshSubsetPartition["geomSubset:materialBind"].interpolation, IECoreScene.PrimitiveVariable.Interpolation.Uniform )
+		self.assertTrue( meshSubsetPartition["geomSubset:materialBind"].indices )
+		self.assertEqual( meshSubsetPartition["geomSubset:materialBind"].data, IECore.StringVectorData(["redFace", "greenFace", "blueFace"]) )
+		self.assertEqual( meshSubsetPartition["geomSubset:materialBind"].indices, IECore.IntVectorData([0, 0, 1, 1, 2, 2]) )
+		# "Fancy" GeomSubset familyName which doesn't do anything for material binds but should come in.
+		self.assertEqual( meshSubsetPartition["geomSubset:fancy"].interpolation, IECoreScene.PrimitiveVariable.Interpolation.Uniform )
+		self.assertTrue( meshSubsetPartition["geomSubset:fancy"].indices )
+		self.assertEqual( meshSubsetPartition["geomSubset:fancy"].data, IECore.StringVectorData(["", "fancy1", "fancy2"]) )
+		self.assertEqual( meshSubsetPartition["geomSubset:fancy"].indices, IECore.IntVectorData([1, 2, 2, 1, 0, 0]) )
+		# GeomSubsets without a familyName shouldn't come through as they're always set to "unrestricted" familyType
+		self.assertFalse( "geomSubset" in meshSubsetPartition )
+
+		# Unsupported familyType "unrestricted"
+		subsetUnrestricted = root.child( "meshSubsetUnrestricted" )
+		self.assertTrue( subsetUnrestricted.hasObject() )
+		meshSubsetUnrestricted = subsetUnrestricted.readObject( 0.0 )
+		self.assertTrue( "surface" in subsetUnrestricted.attributeNames() )
+		self.assertFalse( "surface:geomSubset:redFace" in subsetUnrestricted.attributeNames() )
+		self.assertFalse( "surface:geomSubset:greenFace" in subsetUnrestricted.attributeNames() )
+		self.assertFalse( "surface:geomSubset:blueFace" in subsetUnrestricted.attributeNames() )
+		self.assertFalse( "geomSubset:materialBind" in meshSubsetUnrestricted )
+
+	def testWriteGeomSubsets( self ) :
+
+		fileName = os.path.join( self.temporaryDirectory(), "test.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		mats = []
+		for c in [ imath.Color3f( 1, 0, 0 ), imath.Color3f( 0, 1, 0 ), imath.Color3f( 0, 0, 1 ) ] :
+			surface = IECoreScene.Shader( "UsdPreviewSurface", "surface" )
+			surface.parameters["diffuseColor"] = IECore.Color3fData( c )
+			network = IECoreScene.ShaderNetwork()
+			network.addShader( "surface", surface )
+			network.setOutput( IECoreScene.ShaderNetwork.Parameter( "surface", "surface" ) )
+			mats.append( network )
+
+		meshSubsetNonOverlapping = IECoreScene.MeshPrimitive.createBox( imath.Box3f ( imath.V3f( 0, 0, 0 ), imath.V3f( 1, 1, 1 ) ) )
+		meshSubsetNonOverlapping["geomSubset:materialBind"] = IECoreScene.PrimitiveVariable(
+			IECoreScene.PrimitiveVariable.Interpolation.Uniform,
+			IECore.StringVectorData( ["", "redFace", "blueFace"] ),
+			IECore.IntVectorData( [ 1, 1, 0, 0, 2, 2 ] )
+		)
+		subsetNonOverlapping = root.createChild( "meshSubsetNonOverlapping" )
+		subsetNonOverlapping.writeObject( meshSubsetNonOverlapping, 0 )
+		subsetNonOverlapping.writeAttribute( "surface", mats[1], 0 )
+		subsetNonOverlapping.writeAttribute( "surface:geomSubset:redFace", mats[0], 0 )
+		subsetNonOverlapping.writeAttribute( "surface:geomSubset:blueFace", mats[2], 0 )
+
+		meshSubsetPartition = IECoreScene.MeshPrimitive.createBox( imath.Box3f ( imath.V3f( 0, 0, 0 ), imath.V3f( 1, 1, 1 ) ) )
+		meshSubsetPartition["geomSubset:materialBind"] = IECoreScene.PrimitiveVariable(
+			IECoreScene.PrimitiveVariable.Interpolation.Uniform,
+			IECore.StringVectorData( ["redFace", "greenFace", "blueFace"] ),
+			IECore.IntVectorData( [ 0, 0, 1, 1, 2, 2 ] )
+		)
+		subsetPartition = root.createChild( "meshSubsetPartition" )
+		subsetPartition.writeObject( meshSubsetPartition, 0 )
+		subsetPartition.writeAttribute( "surface:geomSubset:redFace", mats[0], 0 )
+		subsetPartition.writeAttribute( "surface:geomSubset:greenFace", mats[1], 0 )
+		subsetPartition.writeAttribute( "surface:geomSubset:blueFace", mats[2], 0 )
+
+		del root, subsetNonOverlapping, subsetPartition
+
+		# Now read in the UsdGeomSubsets
+
+		stage = pxr.Usd.Stage.Open( fileName )
+
+		primSubsetNonOverlapping = stage.GetPrimAtPath( "/meshSubsetNonOverlapping" )
+		imageableSubsetNonOverlapping = pxr.UsdGeom.Imageable.Get( stage, primSubsetNonOverlapping.GetPath() )
+		primvarsAPI = pxr.UsdGeom.PrimvarsAPI( primSubsetNonOverlapping )
+		self.assertFalse( primvarsAPI.GetPrimvar( "geomSubset:materialBind" ) )
+		subsets = pxr.UsdGeom.Subset.GetGeomSubsets( imageableSubsetNonOverlapping, pxr.UsdGeom.Tokens.face, pxr.UsdShade.Tokens.materialBind )
+		self.assertEqual( len( subsets ), 2 )
+		self.assertEqual( subsets[0].GetPrim().GetName(), "redFace" )
+		self.assertEqual( subsets[1].GetPrim().GetName(), "blueFace" )
+		for subset in subsets :
+			self.assertTrue( subset.GetIndicesAttr().HasAuthoredValue() )
+			self.assertIsInstance( pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ subset.GetPrim() ] )[0][0], pxr.UsdShade.Material )
+			self.assertEqual( subset.GetElementTypeAttr().Get( 0.0 ), pxr.UsdGeom.Tokens.face )
+			self.assertEqual( subset.GetFamilyNameAttr().Get( 0.0 ), pxr.UsdShade.Tokens.materialBind )
+		self.assertIsInstance( pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ primSubsetNonOverlapping ] )[0][0], pxr.UsdShade.Material )
+		self.assertEqual( subsets[0].GetIndicesAttr().Get( 0.0 ), pxr.Vt.IntArray( [0, 1] ) )
+		self.assertEqual( subsets[1].GetIndicesAttr().Get( 0.0 ), pxr.Vt.IntArray( [4, 5] ) )
+		self.assertEqual( pxr.UsdGeom.Subset.GetFamilyType( imageableSubsetNonOverlapping, pxr.UsdShade.Tokens.materialBind ), pxr.UsdGeom.Tokens.nonOverlapping )
+
+		primSubsetPartition = stage.GetPrimAtPath( "/meshSubsetPartition" )
+		imageableSubsetPartition = pxr.UsdGeom.Imageable.Get( stage, primSubsetPartition.GetPath() )
+		primvarsAPI = pxr.UsdGeom.PrimvarsAPI( primSubsetPartition )
+		self.assertFalse( primvarsAPI.GetPrimvar( "geomSubset:materialBind" ) )
+		subsets = pxr.UsdGeom.Subset.GetGeomSubsets( imageableSubsetPartition, pxr.UsdGeom.Tokens.face, pxr.UsdShade.Tokens.materialBind )
+		self.assertEqual( len( subsets ), 3 )
+		self.assertEqual( subsets[0].GetPrim().GetName(), "redFace" )
+		self.assertEqual( subsets[1].GetPrim().GetName(), "greenFace" )
+		self.assertEqual( subsets[2].GetPrim().GetName(), "blueFace" )
+		for subset in subsets :
+			self.assertTrue( subset.GetIndicesAttr().HasAuthoredValue() )
+			self.assertIsInstance( pxr.UsdShade.MaterialBindingAPI.ComputeBoundMaterials( [ subset.GetPrim() ] )[0][0], pxr.UsdShade.Material )
+			self.assertEqual( subset.GetElementTypeAttr().Get( 0.0 ), pxr.UsdGeom.Tokens.face )
+			self.assertEqual( subset.GetFamilyNameAttr().Get( 0.0 ), pxr.UsdShade.Tokens.materialBind )
+		self.assertEqual( subsets[0].GetIndicesAttr().Get( 0.0 ), pxr.Vt.IntArray( [0, 1] ) )
+		self.assertEqual( subsets[1].GetIndicesAttr().Get( 0.0 ), pxr.Vt.IntArray( [2, 3] ) )
+		self.assertEqual( subsets[2].GetIndicesAttr().Get( 0.0 ), pxr.Vt.IntArray( [4, 5] ) )
+		self.assertEqual( pxr.UsdGeom.Subset.GetFamilyType( imageableSubsetPartition, pxr.UsdShade.Tokens.materialBind ), pxr.UsdGeom.Tokens.partition )
+
+		# And that we can load them back in successfully.
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		meshSubsetNonOverlapping2 = root.child( "meshSubsetNonOverlapping" ).readObject( 0.0 )
+		meshSubsetPartition2 = root.child( "meshSubsetPartition" ).readObject( 0.0 )
+		self.assertEqual( meshSubsetNonOverlapping, meshSubsetNonOverlapping2 )
+		self.assertEqual( meshSubsetPartition, meshSubsetPartition2 )
+
+
+	def testWriteLightInScope( self ) :
+
+		# Lights inside a Scope must still be written as lights, not as
+		# Material prims.
+
+		fileName = os.path.join( self.temporaryDirectory(), "lightInScope.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		lights = root.createChild( "lights" )
+		lights.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		light = lights.createChild( "light" )
+		light.writeAttribute(
+			"light",
+			IECoreScene.ShaderNetwork(
+				shaders = { "output" : IECoreScene.Shader( "SphereLight", "light", { "radius" : 2.0 } ) },
+				output = "output"
+			),
+			0
+		)
+
+		del light, lights, root
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		prim = stage.GetPrimAtPath( "/lights/light" )
+		self.assertTrue( prim.IsA( pxr.UsdLux.SphereLight ) )
+		self.assertFalse( prim.IsA( pxr.UsdShade.Material ) )
+		self.assertEqual( pxr.UsdLux.SphereLight( prim ).GetRadiusAttr().Get(), 2.0 )
+
+	def testWriteMaterialBindWithGeomSubsets( self ) :
+
+		# A location bound to a material prim can also have GeomSubset materials.
+		# The binding applies to the whole location, and the GeomSubset materials
+		# must still be written and bound to their subsets.
+
+		fileName = os.path.join( self.temporaryDirectory(), "materialBindWithGeomSubsets.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		networks = []
+		for c in [ imath.Color3f( 1, 0, 0 ), imath.Color3f( 0, 1, 0 ), imath.Color3f( 0, 0, 1 ) ] :
+			networks.append(
+				IECoreScene.ShaderNetwork(
+					shaders = { "surface" : IECoreScene.Shader( "UsdPreviewSurface", "surface", { "diffuseColor" : c } ) },
+					output = ( "surface", "surface" )
+				)
+			)
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		material = materials.createChild( "material" )
+		material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+		material.writeAttribute( "surface", networks[1], 0 )
+
+		mesh = IECoreScene.MeshPrimitive.createBox( imath.Box3f( imath.V3f( 0 ), imath.V3f( 1 ) ) )
+		mesh["geomSubset:materialBind"] = IECoreScene.PrimitiveVariable(
+			IECoreScene.PrimitiveVariable.Interpolation.Uniform,
+			IECore.StringVectorData( [ "", "redFace", "blueFace" ] ),
+			IECore.IntVectorData( [ 1, 1, 0, 0, 2, 2 ] )
+		)
+		meshLocation = root.createChild( "mesh" )
+		meshLocation.writeObject( mesh, 0 )
+		meshLocation.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/material" ), 0 )
+		meshLocation.writeAttribute( "surface", networks[1], 0 )
+		meshLocation.writeAttribute( "surface:geomSubset:redFace", networks[0], 0 )
+		meshLocation.writeAttribute( "surface:geomSubset:blueFace", networks[2], 0 )
+
+		del meshLocation, material, materials, root
+
+		# The whole mesh is bound to the material prim, and each subset to its own material.
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		meshPrim = stage.GetPrimAtPath( "/mesh" )
+		self.assertEqual(
+			pxr.UsdShade.MaterialBindingAPI( meshPrim ).GetDirectBinding().GetMaterialPath(), "/materials/material"
+		)
+
+		subsets = pxr.UsdGeom.Subset.GetGeomSubsets( pxr.UsdGeom.Imageable( meshPrim ), pxr.UsdGeom.Tokens.face, pxr.UsdShade.Tokens.materialBind )
+		self.assertEqual( [ s.GetPrim().GetName() for s in subsets ], [ "redFace", "blueFace" ] )
+		for subset in subsets :
+			material = pxr.UsdShade.MaterialBindingAPI( subset.GetPrim() ).GetDirectBinding().GetMaterial()
+			self.assertTrue( material )
+			self.assertNotEqual( material.GetPath(), "/materials/material" )
+
+		# And they read back.
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		meshLocation = root.child( "mesh" )
+		self.assertEqual( meshLocation.readAttribute( "usd:material:binding", 0 ).value, "/materials/material" )
+		self.assertEqual( meshLocation.readAttribute( "surface", 0 ), networks[1] )
+		self.assertEqual( meshLocation.readAttribute( "surface:geomSubset:redFace", 0 ), networks[0] )
+		self.assertEqual( meshLocation.readAttribute( "surface:geomSubset:blueFace", 0 ), networks[2] )
+
+	def testWriteMaterialBindBeforeMaterial( self ) :
+
+		# A location may be written before the material prim it is bound to,
+		# as happens when it comes first in the hierarchy.
+
+		fileName = os.path.join( self.temporaryDirectory(), "materialBindBeforeMaterial.usda" )
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Write )
+
+		network = IECoreScene.ShaderNetwork(
+			shaders = { "surface" : IECoreScene.Shader( "UsdPreviewSurface", "surface", { "diffuseColor" : imath.Color3f( 1, 0, 0 ) } ) },
+			output = ( "surface", "surface" )
+		)
+		otherNetwork = IECoreScene.ShaderNetwork(
+			shaders = { "surface" : IECoreScene.Shader( "UsdPreviewSurface", "surface", { "diffuseColor" : imath.Color3f( 0, 1, 0 ) } ) },
+			output = ( "surface", "surface" )
+		)
+
+		mesh = IECoreScene.MeshPrimitive.createBox( imath.Box3f( imath.V3f( 0 ), imath.V3f( 1 ) ) )
+		for name, surface in [ ( "matching", network ), ( "notMatching", otherNetwork ) ] :
+			location = root.createChild( name )
+			location.writeObject( mesh, 0 )
+			location.writeAttribute( "usd:material:binding", IECore.StringData( "/materials/material" ), 0 )
+			location.writeAttribute( "surface", surface, 0 )
+			del location
+
+		materials = root.createChild( "materials" )
+		materials.writeAttribute( "usd:schemaType", IECore.StringData( "Scope" ), 0 )
+		material = materials.createChild( "material" )
+		material.writeAttribute( "usd:schemaType", IECore.StringData( "Material" ), 0 )
+		material.writeAttribute( "surface", network, 0 )
+
+		with IECore.CapturingMessageHandler() as mh :
+			del material, materials, root
+
+		# The matching location is bound to the material prim, and the other
+		# gets its own material, as before.
+
+		self.assertEqual(
+			[ m.message for m in mh.messages ],
+			[
+				'Unable to bind material "/materials/material" to "/notMatching" as they do not match.',
+				'Generating unique materials for "/notMatching" (see warnings above).',
+			]
+		)
+
+		stage = pxr.Usd.Stage.Open( fileName )
+		matching = pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( "/matching" ) ).GetDirectBinding()
+		self.assertEqual( matching.GetMaterialPath(), "/materials/material" )
+		self.assertFalse( stage.GetPrimAtPath( "/matching/materials" ) )
+
+		notMatching = pxr.UsdShade.MaterialBindingAPI( stage.GetPrimAtPath( "/notMatching" ) ).GetDirectBinding()
+		self.assertTrue( notMatching.GetMaterialPath().HasPrefix( "/notMatching/materials" ) )
+
+		root = IECoreScene.SceneInterface.create( fileName, IECore.IndexedIO.OpenMode.Read )
+		self.assertEqual( root.child( "matching" ).readAttribute( "surface", 0 ), network )
+		self.assertEqual( root.child( "notMatching" ).readAttribute( "surface", 0 ), otherNetwork )
 
 if __name__ == "__main__":
 	unittest.main()

@@ -123,9 +123,23 @@ class USDScene : public IECoreScene::SceneInterface
 		// Contains all the shader networks for a single material, mapping from material output
 		// (e.g. "surface", "displacement" etc) to the shading network that drives that output.
 		using MaterialNetworks = boost::container::flat_map<pxr::TfToken, IECoreScene::ConstShaderNetworkPtr>;
+		// Contains the materials to be bound for a geom subset.
+		using MaterialSubset = boost::container::flat_map<pxr::TfToken, MaterialNetworks>;
 		// Contains the materials to be bound for this location, indexed by purpose.
-		using Materials = boost::container::flat_map<pxr::TfToken, MaterialNetworks>;
+		using Materials = boost::container::flat_map<pxr::TfToken, MaterialSubset>;
 		Materials m_materials;
+		// Use a material bind if the attribute usd:material:binding was found.
+		using MaterialBinds = boost::container::flat_map<pxr::TfToken, pxr::SdfPath>;
+		MaterialBinds m_materialBinds;
+
+		// Writes `materials` for `prim`, binding it to the materials in `materialBinds` where
+		// they match. Called on destruction, or by IO once the whole scene has been written
+		// for locations with `materialBinds`, so that the bound material prims exist.
+		static void writeMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials, MaterialBinds materialBinds );
+		/// Returns `materials` without the whole-location networks that match
+		/// the material bound to the nearest ancestor of `prim` for the same
+		/// purpose. Those are inherited copies, as given by reading USD.
+		static Materials removeInheritedMaterials( IO *root, const pxr::UsdPrim &prim, const Materials &materials );
 
 };
 

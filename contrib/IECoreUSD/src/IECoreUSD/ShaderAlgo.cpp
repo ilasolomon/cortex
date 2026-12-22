@@ -50,12 +50,16 @@
 
 #include "pxr/usd/usdGeom/primvarsAPI.h"
 #include "pxr/usd/usdShade/utils.h"
+#include "pxr/usd/sdr/registry.h"
+#include "pxr/usd/sdr/shaderNode.h"
+#include "pxr/usd/sdr/shaderProperty.h"
 
 #include "boost/algorithm/string/predicate.hpp"
 #include "boost/algorithm/string/replace.hpp"
 #include "boost/pointer_cast.hpp"
 
 #include <filesystem>
+#include <unordered_set>
 #include <regex>
 
 namespace
@@ -285,6 +289,21 @@ IECore::InternedString readShaderNetworkWalk( const pxr::SdfPath &anchorPath, co
 	IECore::CompoundDataPtr parametersData = new IECore::CompoundData();
 	IECore::CompoundDataMap &parameters = parametersData->writable();
 	std::vector<IECoreScene::ShaderNetwork::Connection> connections;
+
+	auto addParameter = [&parameters, timeCode] ( const IECore::InternedString &name, const pxr::UsdAttribute &attribute ) {
+		if( IECore::DataPtr d = IECoreUSD::DataAlgo::fromUSD( attribute, timeCode ) )
+		{
+			parameters[name] = d;
+			// If there's colorspace data on the parameter, we can store this as
+			// `<name>_colorspace`, this is how MaterialX stores colorspace on
+			// generated OSL nodes so we match here the same behaviour.
+			if( attribute.HasColorSpace() )
+			{
+				parameters[name.string() + "_colorspace"] = new IECore::InternedStringData( attribute.GetColorSpace().GetString() );
+			}
+		}
+	};
+
 	for( pxr::UsdShadeInput &i : usdShader.GetInputs() )
 	{
 		auto sourceAttributes = i.GetValueProducingAttributes();
@@ -310,17 +329,11 @@ IECore::InternedString readShaderNetworkWalk( const pxr::SdfPath &anchorPath, co
 			connections.push_back( {
 				sourceHandle, { handle, fromUSDParameterName( i.GetBaseName() ) }
 			} );
-			if( IECore::DataPtr d = IECoreUSD::DataAlgo::fromUSD( pxr::UsdAttribute( i ), timeCode ) )
-			{
-				parameters[fromUSDParameterName( i.GetBaseName() )] = d;
-			}
+			addParameter( fromUSDParameterName( i.GetBaseName() ), pxr::UsdAttribute( i ) );
 		}
 		else if( type == pxr::UsdShadeAttributeType::Input )
 		{
-			if( IECore::DataPtr d = IECoreUSD::DataAlgo::fromUSD( sourceAttributes[0], timeCode ) )
-			{
-				parameters[fromUSDParameterName( i.GetBaseName() )] = d;
-			}
+			addParameter( fromUSDParameterName( i.GetBaseName() ), sourceAttributes[0] );
 		}
 	}
 
@@ -453,6 +466,14 @@ pxr::UsdShadeConnectableAPI createShaderPrim( const IECoreScene::Shader *shader,
 		// clashes with the names of other shaders.
 		usdShader.SetShaderId( pxr::TfToken( "arnold:" + shader->getName() ) );
 	}
+	else if( boost::starts_with( shader->getType(), "mtlx:" ) )
+	{
+		// MaterialX node definitions are registered in the Sdr registry by
+		// their bare name, eg. `ND_standard_surface_surfaceshader`, with a
+		// `mtlx` source type. The material output (eg. `outputs:mtlx:surface`)
+		// already identifies the render context, so no prefix is needed.
+		usdShader.SetShaderId( pxr::TfToken( shader->getName() ) );
+	}
 	else if(
 		boost::starts_with( shader->getType(), "osl:" ) &&
 		writeConformantOSLShaders()
@@ -500,11 +521,101 @@ pxr::UsdShadeConnectableAPI createShaderPrim( const IECoreScene::Shader *shader,
 	return usdShader.ConnectableAPI();
 }
 
-void writeShaderParameterValues( const IECoreScene::Shader *shader, pxr::UsdShadeConnectableAPI usdShader )
+// The node definition of a MaterialX shader, from which we get the default
+// values of its inputs. Null for other shaders, and for MaterialX shaders
+// whose definitions USD doesn't know.
+pxr::SdrShaderNodeConstPtr materialXNodeDefinition( const IECoreScene::Shader *shader )
 {
+	if( !boost::starts_with( shader->getType(), "mtlx:" ) )
+	{
+		return nullptr;
+	}
+	static const pxr::TfToken g_mtlxSourceType( "mtlx" );
+	return pxr::SdrRegistry::GetInstance().GetShaderNodeByIdentifierAndType( pxr::TfToken( shader->getName() ), g_mtlxSourceType );
+}
+
+// True if `value` is the default value of the input of `nodeDefinition`
+// named `name`. Strings are compared as the "stringy" type of the default.
+bool isDefaultValue( pxr::SdrShaderNodeConstPtr nodeDefinition, const pxr::TfToken &name, const IECore::Data *value )
+{
+	if( !nodeDefinition )
+	{
+		return false;
+	}
+
+	pxr::SdrShaderPropertyConstPtr input = nodeDefinition->GetShaderInput( name );
+	if( !input )
+	{
+		return false;
+	}
+
+	// Inputs without a default, such as those that MaterialX fills in from
+	// the geometry (`texcoord`, `normal`, `tangent`) or empty strings, compare
+	// with the empty value of their type. That is the value Gaffer gives them
+	// when nothing was authored, and writing it would turn a geometric
+	// property into a constant.
+	pxr::VtValue defaultValue = input->GetDefaultValueAsSdfType();
+	if( defaultValue.IsEmpty() )
+	{
+		defaultValue = input->GetTypeAsSdfType().GetSdfType().GetDefaultValue();
+		if( defaultValue.IsEmpty() )
+		{
+			return false;
+		}
+	}
+
+	if( auto *s = IECore::runTimeCast<const IECore::StringData>( value ) )
+	{
+		if( defaultValue.IsHolding<pxr::TfToken>() )
+		{
+			return defaultValue.UncheckedGet<pxr::TfToken>().GetString() == s->readable();
+		}
+		else if( defaultValue.IsHolding<pxr::SdfAssetPath>() )
+		{
+			return defaultValue.UncheckedGet<pxr::SdfAssetPath>().GetAssetPath() == s->readable();
+		}
+		else if( defaultValue.IsHolding<std::string>() )
+		{
+			return defaultValue.UncheckedGet<std::string>() == s->readable();
+		}
+	}
+
+	return IECoreUSD::DataAlgo::toUSD( value ) == defaultValue;
+}
+
+// `connectedParameters` are the parameters that are destinations of connections.
+void writeShaderParameterValues( const IECoreScene::Shader *shader, pxr::UsdShadeConnectableAPI usdShader, const std::unordered_set<IECore::InternedString> &connectedParameters = {} )
+{
+	const pxr::SdrShaderNodeConstPtr nodeDefinition = materialXNodeDefinition( shader );
+
 	for( const auto &p : shader->parametersData()->readable() )
 	{
 		if( writeNonStandardLightParameter( p.first.string(), p.second.get(), usdShader ) )
+		{
+			continue;
+		}
+
+		// Skip colorspace parameters, these will be set using SetColorSpace() on the
+		// USD attribute that it corresponds to.
+		if( boost::ends_with( p.first.string(), "_colorspace" ) )
+		{
+			continue;
+		}
+
+		// Skip MaterialX inputs at their default values, unless they have a
+		// colour space to write. Readers of the file use the defaults of the
+		// node definition for inputs that aren't authored, as MaterialX
+		// documents do. This keeps exported materials to what was changed,
+		// rather than every input of every node. Values of connected inputs
+		// are skipped too, as the connection overrides them.
+		if(
+			nodeDefinition &&
+			!shader->parameters().count( p.first.string() + "_colorspace" ) &&
+			(
+				connectedParameters.count( p.first ) ||
+				isDefaultValue( nodeDefinition, toUSDParameterName( p.first ), p.second.get() )
+			)
+		)
 		{
 			continue;
 		}
@@ -524,6 +635,24 @@ void writeShaderParameterValues( const IECoreScene::Shader *shader, pxr::UsdShad
 			}
 			input = usdShader.CreateInput( toUSDParameterName( p.first ), typeName );
 		}
+
+		// Make sure to set any colorspace parameters onto the attribute
+		// if any exist.
+		auto it = shader->parameters().find( p.first.string() + "_colorspace" );
+		if( it != shader->parameters().end() )
+		{
+			// Reading gives `InternedStringData`, but a parameter set from a
+			// string plug (as in Gaffer) is `StringData`.
+			if( auto *s = IECore::runTimeCast<IECore::InternedStringData>( it->second.get() ) )
+			{
+				pxr::UsdAttribute( input ).SetColorSpace( pxr::TfToken( s->readable().string() ) );
+			}
+			else if( auto *s = IECore::runTimeCast<IECore::StringData>( it->second.get() ) )
+			{
+				pxr::UsdAttribute( input ).SetColorSpace( pxr::TfToken( s->readable() ) );
+			}
+		}
+
 		if( auto *s = IECore::runTimeCast<IECore::StringData>( p.second.get() ) )
 		{
 			// USD has several "stringy" types - convert if necessary.
@@ -599,7 +728,12 @@ pxr::UsdShadeOutput IECoreUSD::ShaderAlgo::writeShaderNetwork( const IECoreScene
 	{
 		const pxr::SdfPath usdShaderPath = shaderContainer.GetPath().AppendChild( pxr::TfToken( pxr::TfMakeValidIdentifier( shader.first.string() ) ) );
 		pxr::UsdShadeConnectableAPI usdShader = createShaderPrim( shader.second.get(), shaderContainer.GetStage(), usdShaderPath );
-		writeShaderParameterValues( shader.second.get(), usdShader );
+		std::unordered_set<IECore::InternedString> connectedParameters;
+		for( const auto &c : shaderNetwork->inputConnections( shader.first ) )
+		{
+			connectedParameters.insert( c.destination.name );
+		}
+		writeShaderParameterValues( shader.second.get(), usdShader, connectedParameters );
 		usdShaders[shader.first] = usdShader;
 
 		if( networkOutput.shader == shader.first )
